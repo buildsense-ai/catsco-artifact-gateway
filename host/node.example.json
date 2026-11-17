@@ -1,0 +1,12 @@
+{
+  "gateway": {
+    "host": "artifact.catsco.cc",
+    "sshPort": 22443,
+    "hostKeyFile": "/etc/catsco-artifact-gateway/gateway_host.pub",
+    "transportUrl": "wss://artifact.catsco.cc/_gateway/tunnel"
+  },
+  "stateDir": "/var/lib/catsco-artifact-gateway/node",
+  "apps": [
+    { "id": "saturday-board", "localPort": 20000 }
+  ]
+}

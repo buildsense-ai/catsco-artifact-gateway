@@ -10,7 +10,7 @@ localhost:20000 上的应用          ← 你写的前端 + 后端 + 本地数�
 https://artifact.catsco.cc/<你的应用 id>/   ← 固定公网地址
 ```
 
-应用**不是静态页面**：它有自己的后端，可以读写本地数据，也可以调用模型。数据留在你的机器上，网关不保存业务数据。
+应用**不是静态页面**：它有自己的后端，可以读写自己的数据，也可以调用模型。数据在应用运行的那台机器上——Bot 自己的设备，或一台[托管节点](HOSTING-NODE.md)。网关两边都不保存业务数据。
 
 ## 2. 你的 bot uid
 
@@ -91,6 +91,8 @@ node scripts/register-app.mjs /etc/catsco-artifact-gateway/gateway.json <registr
 node src/connector.mjs <你的状态目录>/connector.json
 ```
 
+应用跑在一台[托管节点](HOSTING-NODE.md)上时，密钥和 Connector 都在那台机器上，第 1 步和第 3 步换成节点上的两次 HTTP 调用，第 2 步的登记契约不变。
+
 ### 接口对照
 
 **发布/查询/下架走平台**（用你自己的凭据，不需要网关权限）；**取身份由应用后端直接问网关**。
@@ -126,6 +128,7 @@ node scripts/register-app.mjs /etc/catsco-artifact-gateway/gateway.json --remove
 
 ## 8. 诚实的边界
 
+- **应用数据不在平台侧，但也不一定在你的设备上**：跑在托管节点上时，数据在节点上，应用也读不到你设备上的文件或本地服务。
 - **应用地址本身是公开可达的**：任何拿到 URL 的人都能访问。列表过滤只影响"侧栏里显示什么"，不是权限边界。要控权限请在应用内部用 `viewer.id` 做。
 - **列表不是秘密**：不带 `?agent=` 时返回全部应用清单（只有 id/title/url）。
 - **同域共享 origin**：应用用路径区分（`/<app-id>/`），共享 localStorage；不要托管互不信任的页面。

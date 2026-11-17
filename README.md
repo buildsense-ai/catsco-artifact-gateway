@@ -1,13 +1,13 @@
 # catsco-artifact-gateway
 
-独立的轻 Artifact Gateway：把 Bot 本地 HTTP 应用经出站 443 暴露出来，不要求 Bot 用户拥有 root 或公网 IP。现有 Nginx + SSH/WSS 传输提供应用路由，control-plane 提供注册、列表和身份交换；管理员可 opt-in 同 origin 外部标注 runtime（本轮代码未部署）。
+独立的轻 Artifact Gateway：把 HTTP 应用经出站 443 暴露出来，应用跑在 Bot 自己的设备上或一台托管节点上，不要求持有者拥有 root 或公网 IP。现有 Nginx + SSH/WSS 传输提供应用路由，control-plane 提供注册、列表和身份交换；管理员可 opt-in 同 origin 外部标注 runtime（本轮代码未部署）。
 
 ## 实际链路
 
 ```text
 浏览器 HTTPS 443 → Nginx 应用路由 → Gateway loopback 转发端口
                                             ↓ SSH remote forward
-Bot 本地应用 ← OpenSSH 客户端 ← WSS 443 ← 独立 sshd + WSS adapter
+应用（Bot 设备 / 托管节点） ← OpenSSH 客户端 ← WSS 443 ← 独立 sshd + WSS adapter
 ```
 
 采用 OpenSSH 的密钥认证、服务器指纹校验和 remote forwarding，使用 `ws` 的 Node Stream API 承载二进制 SSH 流。没有自造 HTTP 多路复用协议，也不经过 CatsCompany 消息服务或模型 Relay。
@@ -16,7 +16,8 @@ Bot 本地应用 ← OpenSSH 客户端 ← WSS 443 ← 独立 sshd + WSS adapter
 - WSS adapter：普通服务用户运行，仅能连接这个 sshd，不接受任意 upstream 参数。
 - Connector：普通 Agent 用户运行。仅连指定主机、使用固定主机公钥；断线自动退避重连，认证/指纹/端口冲突失败则明确 blocked，不无限重试。
 - 每个应用独立密钥，只允许监听分配的一个 loopback 端口。
-- JSON/SQLite/应用数据保留在 Bot 本地。Gateway 不保存业务数据。
+- 应用可以跑在 Bot 的设备上，也可以跑在一台[托管节点](docs/HOSTING-NODE.md)上。两种部署走同一条隧道，网关侧配置完全一致，差别只在私钥归谁、数据落在哪。
+- JSON/SQLite/应用数据留在应用运行的那台机器上。Gateway 不保存业务数据。
 
 ## 已实测
 

@@ -10,6 +10,7 @@
     "test": "node --test",
     "connector": "node src/connector.mjs",
     "control-plane": "node src/control-plane.mjs",
+    "node-agent": "node host/node-agent.mjs",
     "demo": "node demo/server.mjs"
   },
   "dependencies": {
