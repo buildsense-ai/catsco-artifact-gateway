@@ -136,7 +136,7 @@ curl -fsS -X POST "$NODE/apps/$APP/ready" \
 
 `POST /apps/<id>` 可以重复调用：密钥已存在时原样返回同一把公钥，不会轮换。`POST /apps/<id>/ready` 在新端口与运行中的连接器一致时不会断开重连，所以只改标题或请求体上限的更新不会让应用不可达。
 
-第 1 步的 `agent` 必须与第 2 步的调用者身份一致。网关以调用者 uid 作为归属，节点用它做防抢占；两者不一致时，节点记下的归属会和侧栏显示的对不上，下一次用另一个账号重试又会被 `409` 拒绝。
+第 1 步的 `agent` 必须与第 2 步的调用者身份一致，节点用它做防抢占；两者不一致时，节点记下的绑定会和平台推导的 owner 对不上，下一次用另一个账号重试又会被 `409` 拒绝。网关的 `ownerUid` 由平台按第 2 步调用者推导后下发，`agent` 只记首次发布者。
 
 ## 接口
 
@@ -148,7 +148,13 @@ curl -fsS -X POST "$NODE/apps/$APP/ready" \
 | `POST /apps/<id>/ready` | 写入连接器配置并启动；`remote_port` 变化时重启隧道。连接器已退出时也用这个接口重启 |
 | `DELETE /apps/<id>` | 停隧道并删除连接器配置。**保留密钥与归属**：再次发布必须复用网关已授权的同一把密钥，轮换要显式登记 |
 
-归属按应用记在 `stateDir/<id>/binding.json`。同一个 id 换成另一个 Bot 会返回 `409 agent_mismatch`，与网关的规则一致，只是提前一层。要彻底换主，删掉该目录后重新发布。
+归属按应用记在 `stateDir/<id>/binding.json`。同一个 id 换成另一个 Bot 会返回 `409 agent_mismatch`——这是节点自己的绑定校验（网关侧按 owner 比较，错误码是 `owner_mismatch`），只是提前一层。要彻底换主，删掉该目录后重新发布。
+
+### 已知边界：托管节点发布路径不参与用户归属
+
+节点的发布接口（`POST /apps/<id>`、`POST /apps/<id>/ready`）不经过平台：它们只把 `agent`（bot uid）写进 `binding.json`，不接收也不返回 `ownerUid`、`visibility`，因此这条路径无法取得合法的 `ownerUid`。
+
+网关条目里的 `ownerUid` / `visibility` 只能来自平台登记。如果该应用不是经由平台 `POST /api/artifacts/apps` 登记（例如绕过平台、直接用 `scripts/register-app.mjs` 把节点密钥写进网关配置），它就是 legacy 条目：按 `agent` 归属、`public` 可见性处理，**不支持 `private`**，也不参与按用户的 artifact 清单。接入平台之前，这类托管节点发布的 app 一律按「agent 归属 + public」处理。
 
 ## 与 Bot 本地部署的差异
 

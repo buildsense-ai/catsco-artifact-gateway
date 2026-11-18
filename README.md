@@ -52,7 +52,7 @@ node scripts/init-connector.mjs /absolute/user/state demo artifact.example.com \
   --agent "$CATSCOMPANY_BOT_UID" --title "我的看板"
 ```
 
-`--agent` 声明这个应用属于哪个 bot（从 `CATSCOMPANY_BOT_UID` 读）。它决定应用出现在谁的侧栏里：**没有声明归属的应用不会出现在任何 bot 的侧栏**。初始化会写 `registration.json`，把它交给网关侧登记：
+`--agent` 记的是**首次发布者的 bot uid**（从 `CATSCOMPANY_BOT_UID` 读）；`owner_uid` 由平台按这个 bot 的所有者推导。通过 `register-app` 直连网关配置的登记不经过平台，条目没有 `owner_uid`，按 legacy 处理（`agent` 归属 + `public`）。初始化会写 `registration.json`，把它交给网关侧登记：
 
 ```sh
 node scripts/register-app.mjs /etc/catsco-artifact-gateway/gateway.json <registration.json>
@@ -60,7 +60,7 @@ node scripts/register-app.mjs /etc/catsco-artifact-gateway/gateway.json --list  
 node scripts/register-app.mjs /etc/catsco-artifact-gateway/gateway.json --remove <应用id>   # 下架
 ```
 
-侧栏按 bot 取列表：`GET /api/apps?agent=<bot uid>`，只返回该 bot 的应用。
+侧栏按用户取列表（平台 `GET /api/artifacts/apps`）；网关 `GET /api/apps?agent=<bot uid>` 只作公开兜底，返回该 bot 首次发布的应用且不含 `private`。
 
 初始化生成本地私钥（不会上传）、known_hosts、connector.json，只输出登记所需公钥。管理员将公钥与应用 ID/端口绑定后：
 
@@ -85,7 +85,7 @@ node scripts/local-demo.mjs stop /absolute/user/state/connector.json
 1. 应用注册/列表/账户身份由现有 control-plane 提供。自动标注 runtime 由真实 Nginx 响应注入，见 [配置、过滤条件、SDK 导出、部署/回滚与联合 fixture](docs/ANNOTATION-RUNTIME.md)。会话 open_ref 由 CatsCo 父宿主保存、平台验证，Gateway 不读取或注入它，也不按 viewer cookie 选聊天。
 2. 不包含新 Artifact 列表 UI 或旧 Artifact 删除。旧系统保持运行。
 3. 发布者通过平台 API 注册应用，平台用 control token 调用 Gateway；管理员仍负责 runtime opt-in 与 parent allowlist。
-4. 独立双域名 `artifact.catsco.cc`、`artifact.catsco.cn` 使用 `/<app-id>/` 路径；两个域名无强制跳转，均可访问全部应用。**不是多应用浏览器安全隔离方案**：共享 origin 的 localStorage 等仍共享。只部署本仓库可信、可丢弃 demo；禁止上传任意 Agent 生成的页面。如需运行互不信任的应用，必须另行解决应用间浏览器隔离；路径本身不是隔离边界。
+4. 独立双域名 `artifact.catsco.cc`、`artifact.catsco.cn` 使用 `/<app-id>/` 路径；两个域名无强制跳转，均可访问全部应用。**不是多应用浏览器安全隔离方案**：共享 origin 的 localStorage 等仍共享。只部署本仓库可信、可丢弃 demo；禁止上传任意 Agent 生成的页面。如需运行互不信任的应用，必须另行解决应用间浏览器隔离；路径本身不是隔离边界。`private` 可见性只解决"谁能打开"某个 artifact，不是应用之间的隔离；共享 origin 的结论不变。
 5. 应用路径保留 Cookie/Set-Cookie；tunnel/control ingress 按现有规则剥离。Gateway 添加原有 CSP，并保留上游 CSP 的额外限制，runtime 不放宽它。请求体上限默认 1MB，应用可自行声明到 256MB。HTML opt-in 注入仅适用有长度、≤999999 bytes 的 UTF8/ASCII 文档；chunked/强制压缩/下载等跳过，详见 runtime 文档。
 6. SSH+WSS 会增加进程数与加密开销，尚未压力测试。每应用一个连接只是两机验证方案。
 7. 网络只需出站 443，但仍需允许 WebSocket；强制企业代理/拦截场景未验证。

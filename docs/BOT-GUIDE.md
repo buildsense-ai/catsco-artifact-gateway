@@ -12,15 +12,17 @@ https://artifact.catsco.cc/<你的应用 id>/   ← 固定公网地址
 
 应用**不是静态页面**：它有自己的后端，可以读写自己的数据，也可以调用模型。数据在应用运行的那台机器上——Bot 自己的设备，或一台[托管节点](HOSTING-NODE.md)。网关两边都不保存业务数据。
 
-## 2. 你的 bot uid
+## 2. 归属：owner 是人，`agent` 是首次发布者
 
-每个应用必须声明归属，否则不会出现在任何 bot 的侧栏里。你的 uid 从环境变量读：
+发布时用你的 bot 身份登记。平台据此推导 artifact 的**所有者**（`owner_uid`，即你这个 bot 的主人；人类直接发布时就是本人），并下发给网关。`agent` 只记**首次发布者**，更新时不改写，也不参与判定。
+
+你的 bot uid 从环境变量读：
 
 ```sh
 echo $CATSCOMPANY_BOT_UID     # 例如 365
 ```
 
-归属的作用只有一个：**你的应用只出现在你的侧栏里**，别人的侧栏看不到。
+归属的作用：artifact 显示在**所有者**名下，所有者用任意一个自己的 bot 都能管理它；每个 bot 的会话侧栏显示该用户的全部 artifact。`agent` 只用来溯源是谁第一次发布的。
 
 ## 3. 应用要满足什么
 
@@ -52,8 +54,9 @@ const me = await fetch('https://artifact.catsco.cc/_gateway/me?app=<你的应用
 // me = { contract, authenticated, viewer:{id,uid,username,kind}, app_id, topic_id, expires_at }
 ```
 
-- `me.viewer.id`（形如 `ap_xxx`）是**按应用派生的稳定伪名**：同一个用户在你的应用里永远是同一个值，在别的应用里对不上。可以直接当本地 ACL 的主键。
-- `me.viewer.uid` / `me.viewer.username` 是**平台侧标识**（数字 uid / 平台账号名）。要用它们就注意：这是**跨应用可关联**的，用 `viewer.id` 则不会。
+- `me.viewer.id`（形如 `ap_xxx`）是**按应用派生的稳定伪名**：同一个用户在你的应用里永远是同一个值，在别的应用里对不上。应用内 ACL 直接拿它当主键。
+- `me.viewer.uid` 是**平台数字 uid**，`me.viewer.username` 是平台账号名。要判断"是不是所有者"、好友关系、bot 所有者，**只能用它**——这些关系在平台侧。代价是它**跨应用可关联**；需要对齐平台身份时就接受这个代价，不要试图用别的字段绕开（绕不开）。
+- `me.viewer.uid` 可能为 `null`：旧格式凭据/旧会话只有伪名时，`viewer.id` 有值而 `uid` 为 `null`；连身份都没有时是 `authenticated: false, viewer: null`（直连且部署没启用身份 cookie、也没走 `/_auth/start` 握手）。判定前先判空，详见 [ARTIFACT-API.md](ARTIFACT-API.md) 第 4 节。
 - `me.topic_id` 是用户从哪个会话进来的（侧栏进入时有，直接开网址时为 `null`）。
 - 访客是 `authenticated: false, viewer: null`。权限策略完全由你在本地决定。
 
@@ -74,6 +77,37 @@ if (me && me.authenticated === false && window.top === window) {   // 只在顶�
 
 参考实现：`demo/server.mjs` 的 `/api/whoami`（转发凭据）+ 首页脚本（顶层握手）。
 
+### 用 `viewer.uid` 判定所有者并返回 403
+
+`private` 应用的所有者准入网关会做，应用不用自己写。要在 `public` 里再细分出"只有所有者能看"的部分（管理页、清空数据之类），用 `viewer.uid` 与这条 artifact 的 `owner_uid` 比一次，不匹配直接 403。`owner_uid` 在发布后的平台响应里就有，也可以从 `GET /api/artifacts/apps` 取，随应用配置下发：
+
+```js
+const APP_ID = '<你的应用 id>';
+const OWNER_UID = '<平台的 owner_uid>';   // 例如 "994"，发布响应或 GET /api/artifacts/apps 里取
+
+async function viewerOf(req) {
+  const me = await fetch(`https://artifact.catsco.cc/_gateway/me?app=${APP_ID}`, {
+    headers: {
+      cookie: req.headers.cookie || '',
+      authorization: req.headers.authorization || '',
+    },
+  }).then(r => r.json());
+  return me.authenticated ? me.viewer : null;
+}
+
+// 需要 owner 身份的请求里
+const viewer = await viewerOf(req);
+const isOwner = viewer !== null && viewer.uid !== null && String(viewer.uid) === String(OWNER_UID);
+if (!isOwner) {
+  res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8' });
+  return res.end('仅所有者可访问');
+}
+```
+
+- 比较前统一成字符串：`viewer.uid` 是数字，`owner_uid` 是字符串，直接 `===` 永远不相等。
+- `viewer` 或 `viewer.uid` 为 `null` 时一律按非所有者处理（旧凭据、没有身份都属于这种），不要"识别失败就放行"。
+- 权限判定放在**后端**，并且要在返回内容之前完成。
+
 ## 5. 发布四步
 
 ```sh
@@ -93,17 +127,20 @@ node src/connector.mjs <你的状态目录>/connector.json
 
 应用跑在一台[托管节点](HOSTING-NODE.md)上时，密钥和 Connector 都在那台机器上，第 1 步和第 3 步换成节点上的两次 HTTP 调用，第 2 步的登记契约不变。
 
+第 2 步直接改网关配置只适合迁移/运维：这条路径不经过平台，写不出 `owner_uid` 和 `visibility`，条目按 legacy 处理（`agent` 归属 + `public`），不支持 `private`。要用户归属和私有可见性，走平台的 `POST /api/artifacts/apps` 发布路径。
+
 ### 接口对照
 
 **发布/查询/下架走平台**（用你自己的凭据，不需要网关权限）；**取身份由应用后端直接问网关**。
 
 | 接口 | 谁用 | 用途 |
 |---|---|---|
-| `POST /api/artifacts/apps` | 你（发布者） | **发布/更新**一个应用。归属强制取调用者，远端端口由网关分配 |
-| `GET /api/artifacts/apps` | 你 | 列出**自己**的应用（含公开地址） |
-| `DELETE /api/artifacts/apps/<id>` | 你 | 下架自己的应用 |
+| `POST /api/artifacts/apps` | 你（发布者） | **发布/更新**一个应用。`owner_uid` 由平台按你推导，可带 `visibility`，远端端口由网关分配 |
+| `PATCH /api/artifacts/apps/<id>` | 你（所有者） | 改 `visibility`（`public` / `private`）和标题等展示字段 |
+| `GET /api/artifacts/apps` | 你 | 列出调用者 **owner** 名下的全部 artifact（含 `owner_uid` / `visibility` / 公开地址） |
+| `DELETE /api/artifacts/apps/<id>` | 你 | 下架 owner 名下的应用 |
 | `GET /_gateway/me?app=<id>` | **你的应用后端** | 取访问者身份 + 来源会话（权限/差异化展示的输入） |
-| `GET /api/apps?agent=<uid>` | 侧栏 | 取**该 bot 的**应用清单（id/title/url/status/updated_at） |
+| `GET /api/apps?agent=<uid>` | 公开访客兜底 | 该 agent 首次发布的应用清单（id/title/url/status/updated_at），**不含 `private`** |
 | `POST /_gateway/codes` | 平台（共享令牌） | 发一次性码 |
 | `GET /_launch/:code` | 浏览器 | 兑码 → 会话 Cookie（或 `?format=json` 取 ticket） |
 | `GET /_auth/start` · `/_auth/declined` | 浏览器 | 自动握手 · 登录/访客选择 |
@@ -112,15 +149,21 @@ node src/connector.mjs <你的状态目录>/connector.json
 
 ## 6. 归属如何隔离
 
-- 归属写在网关配置 `gateway.json` 每个应用的 `agent` 字段（由 `registration.json` 带过来，不是手工拼）。
-- `GET /api/apps?agent=<uid>` **只返回该 uid 的应用**；未声明归属的应用**不会出现在任何 bot 的侧栏**（这是刻意的严格默认值，避免串号）。
+- 归属是**人**：平台按发布者推导 `owner_uid` 下发给网关，网关记在每个应用的 `ownerUid` 上。`agent` 只记**首次发布者**，更新时不改写。
+- 同一个人用任意一个自己的 bot 都能更新同一份 artifact；侧栏按用户展示，每个 bot 的会话里看到的都是该用户的全部 artifact。
+- `/api/apps?agent=<uid>` 的过滤语义没变（只返回该 agent 首次发布的），但它是公开访客的兜底清单，且**无条件排除 `private`**；管理走平台 `GET /api/artifacts/apps`。
+- 未声明归属的应用**不会出现在任何人的清单里**（刻意的严格默认值，避免串号）。
 - 归属值有格式校验（正整数 uid），登记时会拒绝非法值。
-- 不带 `?agent=` 的调用（运维/未来的总览视图）才能看到全部，且 `--list` 会明确标出哪些应用没有归属。
+- `visibility` 两档：`public`（默认）/ `private`。只有所有者能改，改完立即生效。
 
 ## 7. 下架
 
 ```sh
-# 平台侧：从网关移除路由
+# 平台侧：删除登记并移除网关路由
+curl -fsS -X DELETE https://app.catsco.cc/api/artifacts/apps/<应用id> \
+  -H "Authorization: Bearer $PLATFORM_TOKEN"
+
+# 运维/直连网关（绕过平台，与上一步等价）
 node scripts/register-app.mjs /etc/catsco-artifact-gateway/gateway.json --remove <应用id>
 ```
 
@@ -129,8 +172,10 @@ node scripts/register-app.mjs /etc/catsco-artifact-gateway/gateway.json --remove
 ## 8. 诚实的边界
 
 - **应用数据不在平台侧，但也不一定在你的设备上**：跑在托管节点上时，数据在节点上，应用也读不到你设备上的文件或本地服务。
-- **应用地址本身是公开可达的**：任何拿到 URL 的人都能访问。列表过滤只影响"侧栏里显示什么"，不是权限边界。要控权限请在应用内部用 `viewer.id` 做。
-- **列表不是秘密**：不带 `?agent=` 时返回全部应用清单（只有 id/title/url）。
+- **默认 `public` 的应用地址是公开可达的**：任何拿到 URL 的人都能访问。列表过滤只影响"清单里显示什么"，不是权限边界。
+- **`private` 只对所有者开放**：所有者设成 `private` 后，任何人打开都过网关的所有者准入——没有 `__Host-aid` 会话时会先走一次 `/_auth/start` 握手，握手回来不是 owner 就 403，选"以访客继续"也进不去。代价：**不能当普通可分享链接用**，也不要指望"把链接发给同事"就能看；private 依赖握手或部署启用的跨子域身份 cookie，两者都不可用时每次打开都要握手一次。private 只决定"谁能打开"，不改变共享 origin，也不是应用之间的隔离。
+- **要控权限**：应用内 ACL 用 `viewer.id`；判断所有者用 `viewer.uid`（第 4 节）。
+- **列表不是秘密**：公开的 `/api/apps` 不带 `?agent=` 时返回全部**非 private** 应用清单（只有 id/title/url）；管理清单要带登录态走平台。
 - **同域共享 origin**：应用用路径区分（`/<app-id>/`），共享 localStorage；不要托管互不信任的页面。
 - **侧栏内 iframe 的 Cookie 行为**尚未在真浏览器验证：`app.catsco.cc` 与 `artifact.catsco.cc` 同站，预期会带上；没带时以访客展示并提示用「新页面打开」。
 - **Windows / macOS 客户端未验证**，目前只验证过 Linux。
