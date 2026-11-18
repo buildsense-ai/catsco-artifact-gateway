@@ -16,6 +16,56 @@ export function botUid(value) {
   if (typeof text !== 'string' || !/^[1-9][0-9]{0,18}$/.test(text)) throw new Error('Expected a positive bot uid');
   return text;
 }
+// Owner of an application: the CatsCompany user uid the platform derives (a
+// bot's owner, or the person publishing directly). This is the field ownership
+// decisions read; `agent` is only the first publisher. Nothing here infers an
+// owner - the platform is the authority - so the gateway just accepts the shape
+// it is handed. A number is accepted because a JSON caller may send either form
+// and normalized to the decimal string the config stores.
+//
+// Absent is valid: entries registered before ownership existed are legacy and
+// keep the old agent-based behaviour, so requiring the field here would make an
+// existing gateway.json unloadable. A legacy entry is upgraded by a later
+// registration that names an owner, not by refusing the old one.
+export function ownerUid(value) {
+  const text = typeof value === 'number' ? String(value) : value;
+  if (typeof text !== 'string' || !/^[1-9][0-9]{0,18}$/.test(text)) throw new Error('Expected a positive owner uid');
+  return text;
+}
+// How an application is exposed. `public` is the default and the historical
+// behaviour; `private` is enforced by the guard route at request time, so this
+// field only records the choice.
+//
+// An unknown value is refused rather than coerced, because every coercion has a
+// fail-open direction: a typo that silently reads as `public` publishes a page
+// its owner asked to keep closed, and that is not visible from the config.
+export const DEFAULT_VISIBILITY = 'public';
+export function visibility(value) {
+  if (value !== 'public' && value !== 'private') throw new Error('Expected visibility public or private');
+  return value;
+}
+// Whether an entry claims to be private. This raw field is what the public
+// directory hides; whether it can actually be enforced is `guardedApp` below.
+export function isPrivateApp(app) {
+  return app?.visibility === 'private';
+}
+// The owner an entry names, or null for a legacy entry. An empty string counts
+// as absent: a hand-edited `""` is not an owner, and treating it as one would
+// leave the entry permanently unopenable instead of falling back to public.
+export function appOwner(app) {
+  const value = app?.ownerUid;
+  if (value === undefined || value === null) return null;
+  const text = String(value).trim();
+  return text === '' ? null : text;
+}
+// Whether an entry must actually be guarded. A legacy entry has no owner to
+// compare a session against and §14.4 serves it as public; rendering a guard
+// for it would at best waste a subrequest per asset and at worst turn a data
+// gap into "nobody can open this". The guard reads the same two fields, so the
+// rendered location and the access check cannot disagree about who is covered.
+export function guardedApp(app) {
+  return isPrivateApp(app) && appOwner(app) !== null;
+}
 export function appTitle(value) {
   if (typeof value !== 'string') throw new Error('Invalid application title');
   const trimmed = value.trim();

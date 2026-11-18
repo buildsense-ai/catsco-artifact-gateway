@@ -646,7 +646,7 @@ test('gateway exposes the control plane and lets applications read their own coo
   const controlBlock = r.locations.split('location ^~ /demo/')[0];
   const toControl = controlBlock.match(/proxy_pass http:\/\/127\.0\.0\.1:22445;/g) || [];
   const forwarded = controlBlock.match(/proxy_pass http:\/\/127\.0\.0\.1:22445; proxy_set_header Host \$host;/g) || [];
-  assert.equal(toControl.length, 7, 'expected the seven shared control routes');
+  assert.equal(toControl.length, 9, 'expected the seven shared control routes plus the forbidden page and the guard');
   assert.equal(forwarded.length, toControl.length, 'every control route must forward the browser Host');
   assert.ok(!renderGateway({ ...CONFIG, controlPort: undefined }).locations.includes('/_gateway/me'), 'control routes are optional');
   for (const controlPort of [80, '22445', 0]) assert.throws(() => renderGateway({ ...CONFIG, controlPort }));
@@ -725,6 +725,127 @@ test('a failed handshake offers login or guest instead of silently continuing', 
 test('the rendered gateway routes the auth handshake to the control plane', () => {
   assert.ok(renderGateway(CONFIG).locations.includes('location ^~ /_auth/'));
   assert.ok(!renderGateway({ ...CONFIG, controlPort: undefined }).locations.includes('/_auth/'));
+});
+
+// --- Private applications ----------------------------------------------------
+//
+// nginx can only ask the guard for a status (auth_request forwards 2xx/401/403
+// and nothing else), so the whole access decision is the status code. A wrong
+// one is either a lockout or an open door, which is why every row of §14.4 is
+// pinned here rather than only the happy path.
+
+const PRIVATE_CONFIG = {
+  ...CONFIG,
+  apps: [
+    { ...CONFIG.apps[0], agent: '365', ownerUid: '994', visibility: 'private' },
+    { ...CONFIG.apps[1], agent: '365', ownerUid: '994', visibility: 'public' },
+    // A legacy entry has no owner. If a hand edit marks one private, §14.4
+    // still serves it as public: the guard must not invent an owner and lock
+    // everybody out of an application nobody can claim.
+    { id: 'legacy', remotePort: 28193, publicKey: 'ssh-ed25519 AAAALEGACY legacy', agent: '365', visibility: 'private' },
+  ],
+};
+
+test('the guard answers the private access matrix', async () => {
+  await withServer(async ({ base, store }) => {
+    const guard = (id, cookie) => fetch(`${base}/_gateway/guard/${id}`, { headers: cookie === undefined ? {} : { Cookie: cookie } });
+
+    assert.equal((await guard('ghost')).status, 404, 'unknown id');
+    assert.equal((await guard('other')).status, 204, 'a public application is not consulted');
+
+    // No session at all is the only condition that asks for a handshake.
+    assert.equal((await guard('demo')).status, 401);
+    assert.equal((await guard('demo', `${COOKIE_NAME}=${'a'.repeat(43)}`)).status, 401, 'an unresolvable cookie is no session');
+
+    const owner = await issueToken(base, '994');
+    assert.equal((await guard('demo', `${COOKIE_NAME}=${owner}`)).status, 204, 'the owner session');
+
+    const stranger = await issueToken(base, '441');
+    assert.equal((await guard('demo', `${COOKIE_NAME}=${stranger}`)).status, 403, 'a session that is not the owner');
+    assert.equal((await guard('demo', `${COOKIE_NAME}=${stranger}`)).status, 403, 'and it stays a 403, never a handshake loop');
+
+    // A session written before `uid` existed is present but identifies nobody:
+    // it is not the owner, and it must not degrade into another handshake.
+    const anonymous = await issueToken(base, '994');
+    delete store.state.sessions[anonymous].uid;
+    assert.equal((await guard('demo', `${COOKIE_NAME}=${anonymous}`)).status, 403, 'a session without a uid');
+
+    // A legacy entry is open, with or without a session.
+    assert.equal((await guard('legacy')).status, 204);
+    assert.equal((await guard('legacy', `${COOKIE_NAME}=${stranger}`)).status, 204);
+
+    assert.equal((await fetch(`${base}/_gateway/guard/demo`, { method: 'POST' })).status, 405);
+  }, { config: PRIVATE_CONFIG });
+});
+
+test('the rendered gateway guards private applications and nothing else', () => {
+  const rendered = renderGateway({ ...PRIVATE_CONFIG, controlPort: 22445 });
+  const privateBlock = rendered.locations.split('location ^~ /demo/')[1].split('location = /other')[0];
+  assert.ok(privateBlock.includes('auth_request /_gateway/guard/demo;'));
+  assert.ok(privateBlock.includes('error_page 401 = @cag_handshake_demo;'));
+  assert.ok(privateBlock.includes('error_page 403 /_gateway/forbidden.html;'));
+
+  // Public applications stay byte-for-byte on the old path: no guard, and no
+  // error_page redirection of their own 401/403 answers.
+  const publicBlock = rendered.locations.split('location ^~ /other/')[1].split('location = /legacy')[0];
+  assert.ok(!publicBlock.includes('auth_request'), 'a public application must not consult the guard');
+  assert.ok(!publicBlock.includes('error_page'));
+
+  // The legacy entry is not guarded either: its private flag has no owner to
+  // compare against, so it is served as public.
+  const legacyBlock = rendered.locations.split('location ^~ /legacy/')[1];
+  assert.ok(!legacyBlock.includes('auth_request'));
+  assert.ok(!rendered.locations.includes('location @cag_handshake_legacy'));
+
+  // The guard route has no public location. Its only route is the internal one
+  // nginx uses for auth_request, so the internet cannot probe which ids exist.
+  const guardBlock = rendered.locations.split('location ^~ /_gateway/guard/')[1].split('}')[0];
+  assert.match(guardBlock, /^ \{ internal; /);
+  assert.ok(!rendered.locations.includes('location = /_gateway/guard'));
+  assert.ok(rendered.locations.includes('location @cag_handshake_demo {'));
+
+  // A private application without a control port has no guard to call, and
+  // rendering it public would be the silent failure this refuses.
+  assert.throws(() => renderGateway({ ...PRIVATE_CONFIG, controlPort: undefined }), /control port/i);
+});
+
+test('a failed handshake for a private application offers no guest entry', async () => {
+  await withServer(async ({ base }) => {
+    const privatePage = await fetch(`${base}/_auth/declined?app=demo&next=%2Fdemo%2F`);
+    assert.equal(privatePage.status, 200);
+    const privateHtml = await privatePage.text();
+    assert.ok(privateHtml.includes('/_auth/start?app=demo'), 'the login retry is the only way forward');
+    assert.ok(!privateHtml.includes('identity=guest'), 'the guest choice must be gone');
+    assert.ok(!privateHtml.includes('<a class="secondary"'), 'no guest link is rendered');
+    assert.match(privateHtml, /无权访问此应用/);
+
+    // A public application keeps both choices.
+    const publicHtml = await (await fetch(`${base}/_auth/declined?app=other&next=%2Fother%2F`)).text();
+    assert.ok(publicHtml.includes('identity=guest'));
+    assert.ok(publicHtml.includes('以访客身份继续'));
+  }, { config: PRIVATE_CONFIG });
+});
+
+test('the public list drops private applications while the platform inventory keeps them', async () => {
+  await withServer(async ({ base }) => {
+    // §14.3: this route is unauthenticated, so a private id must never appear —
+    // not even when the caller names the bot that first published it.
+    const publicList = await (await fetch(`${base}/api/apps`)).json();
+    assert.deepEqual(publicList.apps.map(app => app.id), ['other']);
+    const scoped = await (await fetch(`${base}/api/apps?agent=365`)).json();
+    assert.deepEqual(scoped.apps.map(app => app.id), ['other'], '?agent= is not an exception');
+
+    // The control-token inventory is how the platform manages its own private
+    // applications, so it must still return them with their fields intact.
+    const inventory = await apps(base);
+    assert.equal(inventory.status, 200);
+    const byId = new Map(inventory.body.apps.map(app => [app.id, app]));
+    assert.equal(byId.get('demo').visibility, 'private');
+    assert.equal(byId.get('demo').owner_uid, '994');
+    assert.equal(byId.get('other').visibility, 'public');
+    assert.equal(byId.get('legacy').visibility, 'private', 'the stored value is reported as it is');
+    assert.equal(byId.get('legacy').owner_uid, null, 'a legacy entry reports no owner');
+  }, { config: PRIVATE_CONFIG });
 });
 
 // --- Platform domain cookie relay -------------------------------------------
@@ -1140,6 +1261,35 @@ test('an application without an owner is refused', async () => {
       assert.equal(res.status, 400, `agent ${JSON.stringify(agent)} must be refused`);
     }
     assert.deepEqual(config.read(), config.content, 'not one refused registration may be persisted');
+  }, config);
+});
+
+test('an application cannot be registered as private without an owner', async () => {
+  // A private entry with no owner cannot be enforced. It would vanish from the
+  // public directory while staying reachable by URL - the reader would take it
+  // for protected - so registration refuses it instead of storing that shape.
+  const config = registrationConfig();
+  await withServer(async ({ base }) => {
+    const anonymous = await apps(base, { method: 'POST', body: registration({ visibility: 'private' }) });
+    assert.equal(anonymous.status, 400);
+    assert.equal(anonymous.body.error, 'owner_required_for_private');
+    assert.deepEqual(config.read(), config.content, 'the refused entry must not be persisted');
+
+    // An existing owner is enough: an update need not resend it, which is what
+    // keeps a later publish from accidentally turning private into public.
+    const owned = await apps(base, { method: 'POST', body: registration({ ownerUid: '994', visibility: 'private' }) });
+    assert.equal(owned.status, 201);
+    assert.equal(owned.body.owner_uid, '994');
+    assert.equal(owned.body.visibility, 'private');
+    const republished = await apps(base, { method: 'POST', body: registration({ title: '改名', visibility: 'private' }) });
+    assert.equal(republished.status, 201, 'the recorded owner is inherited');
+    assert.equal(config.read().apps.find(app => app.id === 'board').ownerUid, '994');
+
+    // The same refusal applies when an existing legacy entry is switched to
+    // private: there is still no owner to compare a session against.
+    const legacy = await apps(base, { method: 'POST', body: registration({ id: 'other', agent: '365', visibility: 'private', publicKey: 'ssh-ed25519 AAAAOTHER2 other' }) });
+    assert.equal(legacy.status, 400);
+    assert.equal(legacy.body.error, 'owner_required_for_private');
   }, config);
 });
 
