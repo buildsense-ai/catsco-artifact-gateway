@@ -56,7 +56,7 @@ node scripts/init-connector.mjs /absolute/user/state demo artifact.example.com \
 
 ```sh
 node scripts/register-app.mjs /etc/catsco-artifact-gateway/gateway.json <registration.json>
-node scripts/register-app.mjs /etc/catsco-artifact-gateway/gateway.json --list     # 查看每个应用的归属
+node scripts/register-app.mjs /etc/catsco-artifact-gateway/gateway.json --list     # 列出应用、首次发布者、owner 与可见性
 node scripts/register-app.mjs /etc/catsco-artifact-gateway/gateway.json --remove <应用id>   # 下架
 ```
 

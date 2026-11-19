@@ -108,7 +108,11 @@ if (!isOwner) {
 - `viewer` 或 `viewer.uid` 为 `null` 时一律按非所有者处理（旧凭据、没有身份都属于这种），不要"识别失败就放行"。
 - 权限判定放在**后端**，并且要在返回内容之前完成。
 
-## 5. 发布四步
+## 5. 发布
+
+**正常路径是平台的 `POST /api/artifacts/apps`**（下面的「接口对照」）。平台按调用者推导 `owner_uid`，产物会出现在所有者的侧栏里，也能设 `private`。字段和错误码见 [ARTIFACT-API.md](ARTIFACT-API.md) 第 1 节。
+
+下面的四步是**运维 / 迁移路径**：直接改网关配置，不经过平台。它写不出 `owner_uid` 和 `visibility`，条目按 legacy 处理（`agent` 归属 + `public`），也就是说：不会出现在所有者的侧栏里，也不能设 `private`。只有平台不可用或迁移存量应用时才用。
 
 ```sh
 # 1. 生成密钥与登记载荷（普通用户执行，全在用户目录内）
@@ -125,9 +129,7 @@ node scripts/register-app.mjs /etc/catsco-artifact-gateway/gateway.json <registr
 node src/connector.mjs <你的状态目录>/connector.json
 ```
 
-应用跑在一台[托管节点](HOSTING-NODE.md)上时，密钥和 Connector 都在那台机器上，第 1 步和第 3 步换成节点上的两次 HTTP 调用，第 2 步的登记契约不变。
-
-第 2 步直接改网关配置只适合迁移/运维：这条路径不经过平台，写不出 `owner_uid` 和 `visibility`，条目按 legacy 处理（`agent` 归属 + `public`），不支持 `private`。要用户归属和私有可见性，走平台的 `POST /api/artifacts/apps` 发布路径。
+应用跑在一台[托管节点](HOSTING-NODE.md)上时，密钥和 Connector 都在那台机器上，第 1 步和第 3 步换成节点上的两次 HTTP 调用，第 2 步要用**平台**登记 —— 只有那条路径会写下 `owner_uid`。
 
 ### 接口对照
 
@@ -135,7 +137,7 @@ node src/connector.mjs <你的状态目录>/connector.json
 
 | 接口 | 谁用 | 用途 |
 |---|---|---|
-| `POST /api/artifacts/apps` | 你（发布者） | **发布/更新**一个应用。`owner_uid` 由平台按你推导，可带 `visibility`，远端端口由网关分配 |
+| `POST /api/artifacts/apps` | 你（发布者） | **发布/更新**一个应用。`owner_uid` 由平台按你推导，远端端口由网关分配。新应用一律 `public`，`visibility` 不在发布时生效 |
 | `PATCH /api/artifacts/apps/<id>` | 你（所有者） | 改 `visibility`（`public` / `private`）和标题等展示字段 |
 | `GET /api/artifacts/apps` | 你 | 列出调用者 **owner** 名下的全部 artifact（含 `owner_uid` / `visibility` / 公开地址） |
 | `DELETE /api/artifacts/apps/<id>` | 你 | 下架 owner 名下的应用 |
@@ -154,7 +156,7 @@ node src/connector.mjs <你的状态目录>/connector.json
 - `/api/apps?agent=<uid>` 的过滤语义没变（只返回该 agent 首次发布的），但它是公开访客的兜底清单，且**无条件排除 `private`**；管理走平台 `GET /api/artifacts/apps`。
 - 未声明归属的应用**不会出现在任何人的清单里**（刻意的严格默认值，避免串号）。
 - 归属值有格式校验（正整数 uid），登记时会拒绝非法值。
-- `visibility` 两档：`public`（默认）/ `private`。只有所有者能改，改完立即生效。
+- `visibility` 两档：`public`（默认）/ `private`。只有所有者能改。改回 `public` 立即生效；改成 `private` 要等网关重渲染 nginx（`cag-apply`）之后才真正拦人。
 
 ## 7. 下架
 
@@ -173,7 +175,7 @@ node scripts/register-app.mjs /etc/catsco-artifact-gateway/gateway.json --remove
 
 - **应用数据不在平台侧，但也不一定在你的设备上**：跑在托管节点上时，数据在节点上，应用也读不到你设备上的文件或本地服务。
 - **默认 `public` 的应用地址是公开可达的**：任何拿到 URL 的人都能访问。列表过滤只影响"清单里显示什么"，不是权限边界。
-- **`private` 只对所有者开放**：所有者设成 `private` 后，任何人打开都过网关的所有者准入——没有 `__Host-aid` 会话时会先走一次 `/_auth/start` 握手，握手回来不是 owner 就 403，选"以访客继续"也进不去。代价：**不能当普通可分享链接用**，也不要指望"把链接发给同事"就能看；private 依赖握手或部署启用的跨子域身份 cookie，两者都不可用时每次打开都要握手一次。private 只决定"谁能打开"，不改变共享 origin，也不是应用之间的隔离。
+- **`private` 只对所有者开放**：所有者设成 `private` 后，任何人打开都过网关的所有者准入。准入只认 `__Host-aid` 会话：没有会话会先走一次 `/_auth/start` 握手，握手回来不是 owner 就 403，选"以访客继续"也进不去。平台域的身份 cookie（`catsco_artifact_id`）**不能代替**它 —— 那个 cookie 只让 `/_gateway/me` 认出人，不参与 private 的准入。代价：**不能当普通可分享链接用**，也不要指望"把链接发给同事"就能看。private 只决定"谁能打开"，不改变共享 origin，也不是应用之间的隔离。
 - **要控权限**：应用内 ACL 用 `viewer.id`；判断所有者用 `viewer.uid`（第 4 节）。
 - **列表不是秘密**：公开的 `/api/apps` 不带 `?agent=` 时返回全部**非 private** 应用清单（只有 id/title/url）；管理清单要带登录态走平台。
 - **同域共享 origin**：应用用路径区分（`/<app-id>/`），共享 localStorage；不要托管互不信任的页面。

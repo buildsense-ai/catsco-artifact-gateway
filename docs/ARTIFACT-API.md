@@ -42,7 +42,7 @@ Content-Type: application/json
   "title": "我的看板",
   "publicKey": "ssh-ed25519 AAAA… comment",
   "localPort": 20000,
-  "maxBody": "256m"
+  "uploadLimitMb": 256
 }
 ```
 
@@ -52,9 +52,10 @@ Content-Type: application/json
 | `title` | | 侧栏显示名，≤60 字符，默认取 `id` |
 | `publicKey` | ✅ | 应用侧连接器的 **ed25519 公钥**（私钥永不外传） |
 | `localPort` | | 应用本地监听端口，仅记录/回显 |
-| `maxBody` | | 请求体上限，nginx 写法（`1m` / `256m`）。不写 = `1m`；上限 `256m`，超了会被拒绝 |
-| `visibility` | | `public`（默认）或 `private`。`private` = 只有所有者能打开，见「可见性」 |
+| `uploadLimitMb` | | 请求体上限，**MiB 整数**，只接受 `1` / `16` / `64` / `128` / `256`。不写 = `1`。网关侧按 nginx 写法保存，调用方不要传 `maxBody`：平台不认这个字段，传了会被静默忽略，上限不生效 |
 | `agent` | ❌ | **不接受**。归属由平台按调用者推导为 owner，`agent` 只记首次发布者 —— 见下 |
+
+**发布不接受 `visibility`。** 新应用一律 `public`；要私有请在发布后 `PATCH /api/artifacts/apps/<id>`（见「可见性」）。请求体里带 `visibility` 不会报错，但会被忽略 —— 不要指望靠发布请求把应用设成私有。
 
 成功 → `201`：
 
@@ -106,13 +107,13 @@ Content-Type: application/json
 | 条件 | 结果 |
 |---|---|
 | 未知 id | 404 |
-| 非 `private`，或 legacy 条目没有 `ownerUid` | 204 放行 |
+| 非 `private`，或声明了 `private` 但没有 `ownerUid`（无法强制，按 `public` 服务） | 204 放行 |
 | `private`，有 `__Host-aid` 会话且 `session.uid == owner_uid` | 204 放行 |
 | `private`，没有 `__Host-aid` 会话 | 401，触发一次 `/_auth/start` 握手 |
 | `private`，有会话但 `uid != owner_uid`（含访客 `uid` 为空） | 403，不跳转 |
 
 - 只有「完全没有会话」才触发握手。握手回来仍不是所有者就是 403，不会循环；访客选择「以访客继续」后会话存在但 `uid` 为空，同样 403。
-- 只有所有者能改 `visibility`：`PATCH /api/artifacts/apps/<id>` 带 `{"visibility":"private"}`，改完立即生效，无缓存。
+- 只有所有者能改 `visibility`：`PATCH /api/artifacts/apps/<id>` 带 `{"visibility":"private"}`。**改成 `private` 要等网关重渲染 nginx（`cag-apply`）之后才真正拦人**，在这之前 URL 仍可直接打开；改回 `public` 立即生效，因为准入读的是控制面当前配置。
 - 网关拒绝无法强制的 `private`：声明 `private` 但本次没给 `ownerUid`、条目原本也没有 owner 时，注册返回 `400 owner_required_for_private`。否则会得到"目录里看不见、URL 却能打开"的条目。手工编辑的既有 `gateway.json` 仍按 legacy/public 宽容加载。
 - 公开目录 `GET /api/apps` **无条件排除** `private`；管理接口 `GET /api/artifacts/apps` 照常返回。
 - `artifact.catsco.cc` 与 `artifact.catsco.cn` 是两个 host、两套 `__Host-aid` 会话，各自登录/握手一次。
@@ -125,10 +126,10 @@ GET /api/artifacts/apps/<id>     # 单个；别人的 / 不存在的 → 404
 ```
 
 ```json
-{ "apps": [ { "id", "title", "agent", "owner_uid", "visibility", "remote_port", "url", "urls", "status", "updated_at" } ] }
+{ "apps": [ { "id", "title", "agent", "owner_uid", "visibility", "remote_port", "url", "urls", "updated_at" } ] }
 ```
 
-响应**不含** `publicKey`。字段是**公开清单（`GET /api/apps`）的超集**：后者只有 `id` / `title` / `url` / `status` / `updated_at`，这里额外给出 `urls`（双域名）、`agent`（首次发布者）、`owner_uid`、`visibility`、`remote_port`，所以发布者不需要第二个接口就能知道"我发布了什么、归谁、地址是什么、在哪个域可用"。
+响应**不含** `publicKey`，也不含 `status`：可达性只由公开兜底清单（`GET /api/apps`）探测，管理接口不探测、不冒称。字段是公开清单的超集 —— 后者只有 `id` / `title` / `url` / `status` / `updated_at`，这里额外给出 `urls`（双域名）、`agent`（首次发布者）、`owner_uid`、`visibility`、`remote_port`，所以发布者不需要第二个接口就能知道"我发布了什么、归谁、地址是什么、在哪个域可用"。
 
 ### `status` 的四个取值
 

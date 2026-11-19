@@ -42,12 +42,18 @@ share the origin.
 {
   "contract": "catsco.artifact-viewer.v1",
   "authenticated": true,
-  "viewer": { "id": "ap_9f3c…", "kind": "user" },
+  "viewer": { "id": "ap_9f3c…", "uid": 116, "username": "Lin", "kind": "user" },
   "app_id": "saturday-demo",
   "topic_id": "t_…",
   "expires_at": "2026-10-17T04:00:00.000Z"
 }
 ```
+
+`uid` and `username` are absent on a record written by an older release (the
+session predates them), which is the same case as a legacy credential. The
+session is **application-scoped**: a valid `__Host-aid` for one application does
+not authorize another, so a visitor opening a second private application gets
+one handshake and then that application's own session.
 
 For annotations, the gateway cookie identifies a viewer only. Its legacy topic may be overwritten by another open/tab and cannot choose a message destination. The platform host alone holds open_ref and submits to its authenticated bound endpoint; no open_ref enters this gateway store or HTML. Runtime is a separate operator opt-in; see [ANNOTATION-RUNTIME.md](ANNOTATION-RUNTIME.md).
 
@@ -187,16 +193,17 @@ not guarded.
 ```
 
 When present, the rendered location include adds `/api/apps`, `/_gateway/me`,
-`/_gateway/codes`, `/_gateway/health` and `/_launch/` to the control plane, plus
-the internal `/_gateway/guard/` and `/_gateway/forbidden.html` targets used by
-private applications, and stops stripping cookies on application paths. The
-tunnel location is unchanged and still strips cookies.
+`/_gateway/apps`, `/_gateway/codes`, `/_gateway/health`, `/_auth/` and `/_launch/`
+to the control plane, plus the internal `/_gateway/guard/` and
+`/_gateway/forbidden.html` targets used by private applications, and stops
+stripping cookies on application paths. The tunnel location is unchanged and
+still strips cookies.
 
 Environment for `deploy/control-plane.service` (`/etc/catsco-artifact-gateway/control-plane.env`):
 
 | Variable | Purpose |
 |---|---|
-| `CAG_CONTROL_TOKEN` | shared secret for `POST /_gateway/codes`; at least 32 chars |
+| `CAG_CONTROL_TOKEN` | shared secret for `POST /_gateway/codes`, the whole `/_gateway/apps` inventory (including registration and deletion), and the platform identity lookup; at least 32 chars |
 | `CAG_STATE_FILE` | viewer state, defaults to `/var/lib/catsco-artifact-gateway/viewer-state.json` |
 | `CAG_CORS_ORIGINS` | comma-separated origins allowed to read `/api/apps` |
 | `CAG_HANDSHAKE_URL` | platform handshake page for `/_auth/start`; defaults to `https://app.catsco.cc/artifact-auth.html` (a real file: the platform's single-page app owns extension-less paths), can also come from `handshakeUrl` in `gateway.json` |

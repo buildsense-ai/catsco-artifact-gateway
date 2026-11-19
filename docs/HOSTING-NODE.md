@@ -150,11 +150,11 @@ curl -fsS -X POST "$NODE/apps/$APP/ready" \
 
 归属按应用记在 `stateDir/<id>/binding.json`。同一个 id 换成另一个 Bot 会返回 `409 agent_mismatch`——这是节点自己的绑定校验（网关侧按 owner 比较，错误码是 `owner_mismatch`），只是提前一层。要彻底换主，删掉该目录后重新发布。
 
-### 已知边界：托管节点发布路径不参与用户归属
+### 已知边界：归属来自平台登记，不来自节点
 
-节点的发布接口（`POST /apps/<id>`、`POST /apps/<id>/ready`）不经过平台：它们只把 `agent`（bot uid）写进 `binding.json`，不接收也不返回 `ownerUid`、`visibility`，因此这条路径无法取得合法的 `ownerUid`。
+节点的登记接口（`POST /apps/<id>`、`POST /apps/<id>/ready`）不经过平台：它们只把 `agent`（bot uid）写进 `binding.json`，不接收也不返回 `ownerUid`、`visibility`。所以节点上的应用要拿到归属，就必须走上面第 2 步的平台登记 —— 那一步的调用者决定 `owner_uid`，`agent` 只记首次发布者。
 
-网关条目里的 `ownerUid` / `visibility` 只能来自平台登记。如果该应用不是经由平台 `POST /api/artifacts/apps` 登记（例如绕过平台、直接用 `scripts/register-app.mjs` 把节点密钥写进网关配置），它就是 legacy 条目：按 `agent` 归属、`public` 可见性处理，**不支持 `private`**，也不参与按用户的 artifact 清单。接入平台之前，这类托管节点发布的 app 一律按「agent 归属 + public」处理。
+如果跳过了平台登记（例如直接用 `scripts/register-app.mjs` 把节点密钥写进网关配置），这条应用就是 legacy 条目：按 `agent` 归属、`public` 可见性处理，**不支持 `private`**，也不参与按用户的 artifact 清单。节点侧的 `409 agent_mismatch` 是它自己的绑定校验，改不了这一点。
 
 ## 与 Bot 本地部署的差异
 
