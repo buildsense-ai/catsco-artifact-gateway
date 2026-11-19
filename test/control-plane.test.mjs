@@ -826,14 +826,19 @@ test('a failed handshake for a private application offers no guest entry', async
   }, { config: PRIVATE_CONFIG });
 });
 
-test('the public list drops private applications while the platform inventory keeps them', async () => {
+test('the public list drops enforced private applications and lists an unenforceable one as public', async () => {
   await withServer(async ({ base }) => {
     // §14.3: this route is unauthenticated, so a private id must never appear —
     // not even when the caller names the bot that first published it.
+    //
+    // `legacy` stands for a hand-edited entry that claims private but names no
+    // owner. Nothing can compare a session against nobody, so it is served
+    // publicly; hiding it would advertise a closure that does not exist while the
+    // URL stays reachable.
     const publicList = await (await fetch(`${base}/api/apps`)).json();
-    assert.deepEqual(publicList.apps.map(app => app.id), ['other']);
+    assert.deepEqual(publicList.apps.map(app => app.id), ['other', 'legacy']);
     const scoped = await (await fetch(`${base}/api/apps?agent=365`)).json();
-    assert.deepEqual(scoped.apps.map(app => app.id), ['other'], '?agent= is not an exception');
+    assert.deepEqual(scoped.apps.map(app => app.id), ['other', 'legacy'], '?agent= is not an exception');
 
     // The control-token inventory is how the platform manages its own private
     // applications, so it must still return them with their fields intact.
@@ -843,7 +848,10 @@ test('the public list drops private applications while the platform inventory ke
     assert.equal(byId.get('demo').visibility, 'private');
     assert.equal(byId.get('demo').owner_uid, '994');
     assert.equal(byId.get('other').visibility, 'public');
-    assert.equal(byId.get('legacy').visibility, 'private', 'the stored value is reported as it is');
+    // The response reports what the entry is served as, which is what the
+    // platform's toggle claims. Reporting the stored `private` here would tell
+    // the owner a page is closed while it is open.
+    assert.equal(byId.get('legacy').visibility, 'public', 'an unenforceable private is reported as public');
     assert.equal(byId.get('legacy').owner_uid, null, 'a legacy entry reports no owner');
   }, { config: PRIVATE_CONFIG });
 });

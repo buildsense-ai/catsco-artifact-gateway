@@ -6,7 +6,7 @@
 import http from 'node:http';
 import fs from 'node:fs';
 import { appId, COOKIE_NAME, isToken, ViewerStore, VIEWER_CONTRACT, viewerIdentity } from './viewer-store.mjs';
-import { appOwner, cookieName, DEFAULT_VISIBILITY, guardedApp, httpsUrl, isPrivateApp, ownerUid, port, visibility } from './config.mjs';
+import { appOwner, cookieName, DEFAULT_VISIBILITY, guardedApp, httpsUrl, ownerUid, port, visibility } from './config.mjs';
 // Registration validates a candidate config with the very renderer the
 // deployment uses, so a registration that would break sshd or nginx fails here
 // instead of at the next apply.
@@ -290,10 +290,15 @@ h1{font-size:20px;margin:0 0 8px}p{color:#9aa4b2;margin:0}</style>
 // thing its owner asked to keep closed; and `?agent=` is not an exception
 // because that bot is the first publisher, not the owner. The platform manages
 // private applications through `/_gateway/apps`, which is control-token only.
+//
+// The exclusion test is `guardedApp`, not the raw flag: an entry that claims
+// private but has no owner is served publicly (the loader tolerates a hand-edited
+// file), so hiding it here would advertise a closure that does not exist while
+// the URL stays reachable.
 export function buildAppList(config, { updatedAt = null, agent = null, statuses = null } = {}) {
   const host = config.publicHosts[0];
   return (config.apps || [])
-    .filter(app => !isPrivateApp(app))
+    .filter(app => !guardedApp(app))
     .filter(app => agent === null || String(app.agent) === agent)
     .map(app => ({
       id: app.id,
@@ -496,7 +501,11 @@ export function createControlPlane({
       title: typeof app.title === 'string' && app.title.trim() ? app.title.trim() : app.id,
       agent: app.agent === undefined ? null : String(app.agent),
       owner_uid: owner === '' ? null : owner,
-      visibility: isPrivateApp(app) ? 'private' : DEFAULT_VISIBILITY,
+      // What the entry is actually served as. A hand-edited `private` with no
+      // owner cannot be enforced, and the loader deliberately keeps serving it
+      // publicly rather than refusing to start: reporting it as private here
+      // would tell the platform a closed page that is open.
+      visibility: guardedApp(app) ? 'private' : DEFAULT_VISIBILITY,
       remote_port: app.remotePort,
       url: urls[0],
       urls,
@@ -794,11 +803,12 @@ export function createControlPlane({
   function guardStatus(entry, req) {
     // An id with no entry cannot be authorized and protects no page.
     if (!entry) return 404;
-    // Not private, or a private legacy entry with no owner to compare against:
-    // served exactly as before. Guarding the latter would be a silent
-    // private-ing nobody could undo (§14.4).
+    // Not private, or a private entry with no owner to compare against: served
+    // exactly as before. Guarding the latter would be a silent private-ing nobody
+    // could undo (§14.4), and the directory lists it as public for the same
+    // reason.
     const owner = appOwner(entry);
-    if (!isPrivateApp(entry) || owner === null) return 204;
+    if (!guardedApp(entry)) return 204;
     // Only a resolving session counts. A cookie that no longer resolves is the
     // same as no session: the visitor gets one handshake like any first-time
     // visitor instead of being locked out by a stale token. A platform domain
@@ -836,7 +846,7 @@ export function createControlPlane({
         // Private entries are dropped here as well so they are not probed: this
         // is the same exclusion `buildAppList` applies, and the reason it is
         // unconditional is documented there.
-        const listed = (current.config.apps || []).filter(app => !isPrivateApp(app) && (agent === null || String(app.agent) === agent));
+        const listed = (current.config.apps || []).filter(app => !guardedApp(app) && (agent === null || String(app.agent) === agent));
         let statuses = null;
         try {
           statuses = await statusProbe.probeAll(listed);
