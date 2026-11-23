@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { guardedApp } from '../src/config.mjs';
 import { renderGateway } from '../src/gateway-config.mjs';
 import { inspectLease, LEASE, remotePortAvailable, retireRemotePort } from '../src/remote-ports.mjs';
 
@@ -36,7 +37,10 @@ if (second === '--list') {
     // entry can only name one when the platform registered it.
     agent: app.agent ?? null,
     owner: app.ownerUid ?? null,
-    visibility: app.visibility === 'private' ? 'private' : 'public',
+    // What the entry is served as, not the raw flag: a hand-edited `private`
+    // without an owner cannot be enforced and the loader serves it publicly, so
+    // reporting `private` here would describe a closed page that is open.
+    visibility: guardedApp(app) ? 'private' : 'public',
     remotePort: app.remotePort,
   }));
   const legacy = rows.filter(row => row.owner === null).map(row => row.id);

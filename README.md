@@ -52,7 +52,7 @@ node scripts/init-connector.mjs /absolute/user/state demo artifact.example.com \
   --agent "$CATSCOMPANY_BOT_UID" --title "我的看板"
 ```
 
-`--agent` 记的是**首次发布者的 bot uid**（从 `CATSCOMPANY_BOT_UID` 读）；`owner_uid` 由平台按这个 bot 的所有者推导。通过 `register-app` 直连网关配置的登记不经过平台，条目没有 `owner_uid`，按 legacy 处理（`agent` 归属 + `public`）。初始化会写 `registration.json`，把它交给网关侧登记：
+`--agent` 记的是**首次发布者的 bot uid**（从 `CATSCOMPANY_BOT_UID` 读）；`owner_uid` 由平台按这个 bot 的所有者推导。直接改网关配置的 `register-app` 不经过平台：登记文件里显式给了 `ownerUid` / `visibility` 才会写进条目，不给就是 legacy 条目（`agent` 归属 + `public`）。`init-connector` 不写 `registration.json`，走这条路时按上面的字段自己拼一个（`id` / `title` / `agent` / `publicKey` / `remotePort`，不含私钥）：
 
 ```sh
 node scripts/register-app.mjs /etc/catsco-artifact-gateway/gateway.json <registration.json>

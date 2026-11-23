@@ -154,7 +154,7 @@ curl -fsS -X POST "$NODE/apps/$APP/ready" \
 
 节点的登记接口（`POST /apps/<id>`、`POST /apps/<id>/ready`）不经过平台：它们只把 `agent`（bot uid）写进 `binding.json`，不接收也不返回 `ownerUid`、`visibility`。所以节点上的应用要拿到归属，就必须走上面第 2 步的平台登记 —— 那一步的调用者决定 `owner_uid`，`agent` 只记首次发布者。
 
-如果跳过了平台登记（例如直接用 `scripts/register-app.mjs` 把节点密钥写进网关配置），这条应用就是 legacy 条目：按 `agent` 归属、`public` 可见性处理，**不支持 `private`**，也不参与按用户的 artifact 清单。节点侧的 `409 agent_mismatch` 是它自己的绑定校验，改不了这一点。
+如果跳过了平台登记（例如直接用 `scripts/register-app.mjs` 把节点密钥写进网关配置），这条应用只有在登记文件里显式带上 `ownerUid` 时才有归属和 `private` 的可能；不带就是 legacy 条目：按 `agent` 归属、`public` 可见性处理，也不参与按用户的 artifact 清单。节点侧的 `409 agent_mismatch` 是它自己的绑定校验，改不了这一点。
 
 ## 与 Bot 本地部署的差异
 

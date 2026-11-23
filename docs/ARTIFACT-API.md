@@ -52,7 +52,7 @@ Content-Type: application/json
 | `title` | | 侧栏显示名，≤60 字符，默认取 `id` |
 | `publicKey` | ✅ | 应用侧连接器的 **ed25519 公钥**（私钥永不外传） |
 | `localPort` | | 应用本地监听端口，仅记录/回显 |
-| `uploadLimitMb` | | 请求体上限，**MiB 整数**，只接受 `1` / `16` / `64` / `128` / `256`。不写 = `1`。网关侧按 nginx 写法保存，调用方不要传 `maxBody`：平台不认这个字段，传了会被静默忽略，上限不生效 |
+| `uploadLimitMb` | | 请求体上限，**MiB 整数**，只接受 `1` / `16` / `64` / `128` / `256`。新建时不写 = `1`；更新时不写保留已登记的值。网关侧按 nginx 写法保存，调用方不要传 `maxBody`：平台不认这个字段，传了会被静默忽略，上限不生效 |
 | `agent` | ❌ | **不接受**。归属由平台按调用者推导为 owner，`agent` 只记首次发布者 —— 见下 |
 
 **发布不接受 `visibility`。** 新应用一律 `public`；要私有请在发布后 `PATCH /api/artifacts/apps/<id>`（见「可见性」）。请求体里带 `visibility` 不会报错，但会被忽略 —— 不要指望靠发布请求把应用设成私有。
@@ -115,7 +115,7 @@ Content-Type: application/json
 - 只有「完全没有会话」才触发握手。握手回来仍不是所有者就是 403，不会循环；访客选择「以访客继续」后会话存在但 `uid` 为空，同样 403。
 - 只有所有者能改 `visibility`：`PATCH /api/artifacts/apps/<id>` 带 `{"visibility":"private"}`。**改成 `private` 要等网关重渲染 nginx（`cag-apply`）之后才真正拦人**，在这之前 URL 仍可直接打开；改回 `public` 立即生效，因为准入读的是控制面当前配置。
 - 网关拒绝无法强制的 `private`：声明 `private` 但本次没给 `ownerUid`、条目原本也没有 owner 时，注册返回 `400 owner_required_for_private`。否则会得到"目录里看不见、URL 却能打开"的条目。手工编辑的既有 `gateway.json` 仍按 legacy/public 宽容加载。
-- 公开目录 `GET /api/apps` **无条件排除** `private`；管理接口 `GET /api/artifacts/apps` 照常返回。
+- 公开目录 `GET /api/apps` 排除可强制执行的 `private`（`private` 且有 `ownerUid`）；手编 `private` 却没有 owner 的条目无法强制，按 `public` 服务并从目录照常列出。管理接口 `GET /api/artifacts/apps` 照常返回。
 - `artifact.catsco.cc` 与 `artifact.catsco.cn` 是两个 host、两套 `__Host-aid` 会话，各自登录/握手一次。
 
 ## 2. 查询
@@ -184,7 +184,7 @@ GET /.well-known/catsco-app.json
 |---|---|---|
 | 调用方 | **发布者 / 所有者**（bot / 人，带登录态） | **公开访客兜底**（全屏查看器一类的无登录浏览） |
 | 鉴权 | 需要登录；返回调用者 owner 名下的 | **无鉴权**（公网可访问） |
-| 返回 | 管理视角：`owner_uid` / `visibility` / `remote_port` / 双域名地址 | 展示视角：`id` / `title` / `url` / `status` / `updated_at`；**无条件排除 `private`** |
+| 返回 | 管理视角：`owner_uid` / `visibility` / `remote_port` / 双域名地址 | 展示视角：`id` / `title` / `url` / `status` / `updated_at`；排除可强制执行的 `private`（见第 1 节「可见性」） |
 | 用途 | "我有哪些 artifact、怎么管理" | "公开页面上兜底列什么" |
 
 侧栏已经改走平台接口：带登录态取调用者 owner 的全部 artifact，因此在任何 bot 的会话里显示的都是同一个人的完整清单。网关 `/api/apps` 只剩公开兜底用途，并且永远不返回 `private`——即使带 `?agent=` 也不返回。
