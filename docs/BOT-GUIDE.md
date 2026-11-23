@@ -115,17 +115,19 @@ if (!isOwner) {
 下面的三步是**运维 / 迁移路径**：直接改网关配置，不经过平台。归属取决于登记文件：显式写了 `ownerUid` 才会写进条目，`visibility` 同理；不写就是 legacy 条目（`agent` 归属 + `public`），不会出现在所有者的侧栏里，也不能设 `private` —— 声明 `private` 却没有 `ownerUid` 时脚本直接拒绝。只有平台不可用或迁移存量应用时才用。
 
 ```sh
-# 1. 生成密钥与连接器配置。远端端口填 auto 时只生成密钥并打印 publicKey；
-#    拿到网关分配的端口后，用同一个命令再跑一次（把 auto 换成端口）才会写出 connector.json
+# 1. 生成密钥与连接器配置。远端端口填 auto 时只生成密钥并打印 publicKey（发给网关发布）；
+#    拿到网关分配的端口后，用同一个命令再跑一次（把 auto 换成端口），写出
+#    connector.json 和 registration.json
 node scripts/init-connector.mjs \
   <你的状态目录> <应用id> artifact.catsco.cc 22443 <远端端口|auto> <本地端口> \
   <网关公钥文件> wss://artifact.catsco.cc/_gateway/tunnel \
   --agent $CATSCOMPANY_BOT_UID --title "我的看板"
 
 # 2. 登记（需要网关配置的写权限；没有就把它交给平台侧执行）
-#    走平台发布不需要任何文件，直接用接口；只有这条路需要一个登记文件，内容是
-#    {"id","title","agent","publicKey","remotePort"}（不含私钥）
-node scripts/register-app.mjs /etc/catsco-artifact-gateway/gateway.json <登记文件.json>
+#    registration.json 已由第 1 步写出，字段 {"id","title","agent","publicKey","remotePort"}（不含私钥）；
+#    它故意不写 ownerUid / visibility，登记出来是 legacy 条目（agent 归属 + public），
+#    要归属或 private 得先在文件里手动补上这两个字段。
+node scripts/register-app.mjs /etc/catsco-artifact-gateway/gateway.json <你的状态目录>/registration.json
 
 # 3. 启动
 node src/connector.mjs <你的状态目录>/connector.json

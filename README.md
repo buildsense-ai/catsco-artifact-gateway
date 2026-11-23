@@ -52,17 +52,19 @@ node scripts/init-connector.mjs /absolute/user/state demo artifact.example.com \
   --agent "$CATSCOMPANY_BOT_UID" --title "我的看板"
 ```
 
-`--agent` 记的是**首次发布者的 bot uid**（从 `CATSCOMPANY_BOT_UID` 读）；`owner_uid` 由平台按这个 bot 的所有者推导。直接改网关配置的 `register-app` 不经过平台：登记文件里显式给了 `ownerUid` / `visibility` 才会写进条目，不给就是 legacy 条目（`agent` 归属 + `public`）。`init-connector` 不写 `registration.json`，走这条路时按上面的字段自己拼一个（`id` / `title` / `agent` / `publicKey` / `remotePort`，不含私钥）：
+`--agent` 记的是**首次发布者的 bot uid**（从 `CATSCOMPANY_BOT_UID` 读）；`owner_uid` 由平台按这个 bot 的所有者推导。远端端口填 `auto` 时只生成密钥并打印待发布的 `publicKey`；拿到网关分配的端口后用同一个命令再跑一次（把 `auto` 换成端口），会在同一目录写出 `connector.json` 和 `registration.json`（`0600`，字段 `id` / `title` / `agent` / `publicKey` / `remotePort`，不含私钥），后者可直接交给 `register-app`：
 
 ```sh
-node scripts/register-app.mjs /etc/catsco-artifact-gateway/gateway.json <registration.json>
+node scripts/register-app.mjs /etc/catsco-artifact-gateway/gateway.json /absolute/user/state/registration.json
 node scripts/register-app.mjs /etc/catsco-artifact-gateway/gateway.json --list     # 列出应用、首次发布者、owner 与可见性
 node scripts/register-app.mjs /etc/catsco-artifact-gateway/gateway.json --remove <应用id>   # 下架
 ```
 
+`registration.json` 故意不写 `ownerUid` / `visibility`：平台发布的条目由平台推导所有者，这两个字段缺失时直接登记出来的是 legacy 条目（`agent` 归属 + `public`）。要所有者归属或 `private` 条目，得在文件里手动补上这两个字段。
+
 侧栏按用户取列表（平台 `GET /api/artifacts/apps`）；网关 `GET /api/apps?agent=<bot uid>` 只作公开兜底，返回该 bot 首次发布的应用且不含 `private`。
 
-初始化生成本地私钥（不会上传）、known_hosts、connector.json，只输出登记所需公钥。管理员将公钥与应用 ID/端口绑定后：
+`auto` 那一趟生成本地私钥（不会上传）并输出登记所需公钥；端口确定后的那一趟写出 `known_hosts`、`connector.json` 和 `registration.json`。应用登记完成、端口确定后：
 
 ```sh
 # 普通应用使用现有进程管理器；下面只运行连接器

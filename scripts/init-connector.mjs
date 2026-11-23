@@ -56,7 +56,23 @@ const config = validateConnector({ appId, agent, title, host, user: 'cag_ingress
 const pin = `[${host}]:${sshPort} ${gatewayKey.split(' ').slice(0, 2).join(' ')}\n`;
 if (fs.existsSync(config.knownHostsFile) && fs.readFileSync(config.knownHostsFile, 'utf8') !== pin) throw new Error('Existing host pin differs: explicit key rotation required');
 fs.writeFileSync(config.knownHostsFile, pin, { mode: 0o600 });
-fs.writeFileSync(path.join(dir, 'connector.json'), JSON.stringify(config, null, 2), { mode: 0o600 });
+const configFile = path.join(dir, 'connector.json');
+fs.writeFileSync(configFile, JSON.stringify(config, null, 2), { mode: 0o600 });
+
+// `register-app` needs exactly these five fields; the private key stays in
+// id_ed25519. ownerUid and visibility are deliberately absent: the platform
+// derives the owner for applications published through it, and a missing
+// ownerUid/visibility is what keeps a direct registration a legacy public entry.
+// An operator who wants ownership or a private entry adds both fields by hand.
+const registrationFile = path.join(dir, 'registration.json');
+const registration = {
+  id: appId,
+  title,
+  agent,
+  publicKey: fs.readFileSync(`${identityFile}.pub`, 'utf8').trim(),
+  remotePort: config.remotePort,
+};
+fs.writeFileSync(registrationFile, JSON.stringify(registration, null, 2), { mode: 0o600 });
 
 console.log(JSON.stringify({
   appId,
@@ -65,6 +81,7 @@ console.log(JSON.stringify({
   remotePort: config.remotePort,
   localPort: config.localPort,
   osUid: process.getuid?.(),
-  config: path.join(dir, 'connector.json'),
-  next: `node src/connector.mjs ${path.join(dir, 'connector.json')}`,
+  config: configFile,
+  registration: registrationFile,
+  next: `node src/connector.mjs ${configFile}`,
 }, null, 2));
