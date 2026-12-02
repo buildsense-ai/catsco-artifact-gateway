@@ -13,18 +13,21 @@ browser (in frame)  ──GET /_launch/:code?format=json────────
 browser (no ticket) ──GET /_auth/start───────────────────────► platform handshake
 browser (no identity) ──GET /_auth/declined──────────────────► login or guest choice
 application backend ──GET /_gateway/me───────────────────────► viewer or guest
+nginx (auth_request) ──GET /_gateway/guard/:id───────────────► private access status
 ```
 
 ## Identity contract
 
 One concept, two lifetimes: a **code** is a one-time ticket that lives seconds
 and is redeemed into a **session** that lives days. Both are opaque random
-strings. The server keeps four fields per record and nothing else:
+strings. The server keeps six fields per record and nothing else:
 
 | Field | Meaning |
 |---|---|
 | `app` | application the ticket is valid for |
 | `sub` | application-scoped pseudonym (`ap_…`, HMAC of secret + app + uid) |
+| `uid` | platform user id, or absent on a record written by an older release |
+| `username` | platform account name, or absent on an older record |
 | `topic` | legacy entry context hint, or null; never annotation routing authority |
 | `exp` | expiry; one-time records additionally carry `used` |
 
@@ -39,12 +42,18 @@ share the origin.
 {
   "contract": "catsco.artifact-viewer.v1",
   "authenticated": true,
-  "viewer": { "id": "ap_9f3c…", "kind": "user" },
+  "viewer": { "id": "ap_9f3c…", "uid": 116, "username": "Lin", "kind": "user" },
   "app_id": "saturday-demo",
   "topic_id": "t_…",
   "expires_at": "2026-10-17T04:00:00.000Z"
 }
 ```
+
+`uid` and `username` are absent on a record written by an older release (the
+session predates them), which is the same case as a legacy credential. The
+session is **application-scoped**: a valid `__Host-aid` for one application does
+not authorize another, so a visitor opening a second private application gets
+one handshake and then that application's own session.
 
 For annotations, the gateway cookie identifies a viewer only. Its legacy topic may be overwritten by another open/tab and cannot choose a message destination. The platform host alone holds open_ref and submits to its authenticated bound endpoint; no open_ref enters this gateway store or HTML. Runtime is a separate operator opt-in; see [ANNOTATION-RUNTIME.md](ANNOTATION-RUNTIME.md).
 
@@ -128,6 +137,53 @@ Whether the same-site cookie is accepted inside the CatsCompany sidebar frame
 must be confirmed in a real browser (see `docs/CONTROL-PLANE-ACCEPTANCE.md`);
 the bearer form is the tested fallback and needs no application change.
 
+## Private applications
+
+An entry may carry `visibility: "private"`, meaning only the owner may open it.
+The platform decides who that is (`ownerUid`); the gateway only executes it. A
+private application's location gets:
+
+```nginx
+location ^~ /<id>/ {
+    auth_request /_gateway/guard/<id>;
+    error_page 401 = @cag_handshake_<id>;
+    error_page 403 /_gateway/forbidden.html;
+    ...
+}
+```
+
+`auth_request` forwards only the status, so the decision has to be the status
+code:
+
+| Condition | Answer |
+|---|---|
+| unknown id | 404 |
+| not private, or a legacy entry with no owner | 204 |
+| private and `session.uid == ownerUid` | 204 |
+| private and no `__Host-aid` session | 401, one handshake |
+| private and a session that is not the owner (including a guest or old session with no uid) | 403, no redirect |
+
+Only "no session at all" is 401. After a handshake the session exists, so a
+non-owner is 403 and cannot loop; `/_auth/declined` omits the guest choice for a
+guarded application for the same reason. A cookie that no longer resolves counts
+as no session.
+
+`/_gateway/guard/<id>` and `/_gateway/forbidden.html` are rendered as `internal`
+locations proxied to the loopback control port: nginx can call them for
+auth_request, the public host cannot. A private application is refused at
+render time when `controlPort` is absent, because there would be no guard to
+call. A registration that declares `private` while naming no owner - and
+replacing no owned entry - is refused with `400 owner_required_for_private`: an
+entry that cannot be enforced would be hidden from the directory yet still
+reachable by URL. Loading a hand-edited config keeps the tolerant legacy/public
+behaviour.
+
+`auth_request` next to the opt-in annotation `sub_filter` was verified on a real
+nginx (T0): both directives coexist in one location and produce the same bytes
+as an unguarded location, provided `proxy_buffering` stays off, the runtime's
+`Accept-Encoding` override stays in place, and the runtime asset locations are
+not guarded.
+
 ## Configuration
 
 `gateway.json` gains one optional field:
@@ -137,15 +193,17 @@ the bearer form is the tested fallback and needs no application change.
 ```
 
 When present, the rendered location include adds `/api/apps`, `/_gateway/me`,
-`/_gateway/codes`, `/_gateway/health` and `/_launch/` to the control plane and
-stops stripping cookies on application paths. The tunnel location is unchanged
-and still strips cookies.
+`/_gateway/apps`, `/_gateway/codes`, `/_gateway/health`, `/_auth/` and `/_launch/`
+to the control plane, plus the internal `/_gateway/guard/` and
+`/_gateway/forbidden.html` targets used by private applications, and stops
+stripping cookies on application paths. The tunnel location is unchanged and
+still strips cookies.
 
 Environment for `deploy/control-plane.service` (`/etc/catsco-artifact-gateway/control-plane.env`):
 
 | Variable | Purpose |
 |---|---|
-| `CAG_CONTROL_TOKEN` | shared secret for `POST /_gateway/codes`; at least 32 chars |
+| `CAG_CONTROL_TOKEN` | shared secret for `POST /_gateway/codes`, the whole `/_gateway/apps` inventory (including registration and deletion), and the platform identity lookup; at least 32 chars |
 | `CAG_STATE_FILE` | viewer state, defaults to `/var/lib/catsco-artifact-gateway/viewer-state.json` |
 | `CAG_CORS_ORIGINS` | comma-separated origins allowed to read `/api/apps` |
 | `CAG_HANDSHAKE_URL` | platform handshake page for `/_auth/start`; defaults to `https://app.catsco.cc/artifact-auth.html` (a real file: the platform's single-page app owns extension-less paths), can also come from `handshakeUrl` in `gateway.json` |

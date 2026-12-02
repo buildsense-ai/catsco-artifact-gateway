@@ -6,7 +6,7 @@
 import http from 'node:http';
 import fs from 'node:fs';
 import { appId, COOKIE_NAME, isToken, ViewerStore, VIEWER_CONTRACT, viewerIdentity } from './viewer-store.mjs';
-import { cookieName, httpsUrl, port } from './config.mjs';
+import { appOwner, cookieName, DEFAULT_VISIBILITY, guardedApp, httpsUrl, ownerUid, port, visibility } from './config.mjs';
 // Registration validates a candidate config with the very renderer the
 // deployment uses, so a registration that would break sshd or nginx fails here
 // instead of at the next apply.
@@ -241,21 +241,42 @@ function gatewayOrigin(req, hosts) {
   return `https://${matchBySuffix(hosts, req.headers.host)}`;
 }
 
-function choicePage(app, next) {
+function choicePage(app, next, { privateApp = false } = {}) {
   const retry = `/_auth/start?app=${app}&next=${encodeURIComponent(next)}`;
   const guest = `${next}${next.includes('?') ? '&' : '?'}identity=guest`;
+  // A private application has no guest path: only the owner's platform identity
+  // opens it. Offering "continue as guest" would just bounce the visitor off the
+  // guard with a 403, so the option is omitted rather than shown and refused.
+  const heading = privateApp ? '无权访问此应用' : '未检测到 CatsCompany 登录';
+  const intro = privateApp
+    ? '这个应用仅对所有者开放。当前身份不是所有者；以访客身份继续也无法打开。'
+    : '无法自动确认你的身份。可以登录后回来，或者以访客身份继续使用本应用。';
+  const guestLink = privateApp ? '' : `<a class="secondary" href="${guest}">以访客身份继续</a>`;
   return `<!doctype html>
 <html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>需要身份确认</title>
+<title>${heading}</title>
 <style>body{margin:0;background:#0f1115;color:#e8ecf3;font:16px/1.7 -apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif}
 main{max-width:520px;margin:12vh auto;padding:28px;background:#171a21;border:1px solid #2a2f3a;border-radius:12px}
 h1{font-size:20px;margin:0 0 8px}p{color:#9aa4b2;margin:0 0 18px}
 a{display:block;padding:12px 16px;border-radius:9px;text-decoration:none;margin:8px 0;text-align:center}
 a.primary{background:#1f6feb;color:#fff}a.secondary{border:1px solid #2a2f3a;color:#e8ecf3}</style>
-<main><h1>未检测到 CatsCompany 登录</h1>
-<p>无法自动确认你的身份。可以登录后回来，或者以访客身份继续使用本应用。</p>
-<a class="primary" href="${retry}">登录 CatsCompany</a>
-<a class="secondary" href="${guest}">以访客身份继续</a></main></html>`;
+<main><h1>${heading}</h1>
+<p>${intro}</p>
+<a class="primary" href="${retry}">登录 CatsCompany</a>${guestLink}</main></html>`;
+}
+
+// The page a private application answers with when the visitor does have a
+// session but it is not the owner. Deliberately generic: naming the owner or the
+// application would confirm to a stranger that the id exists.
+function forbiddenPage() {
+  return `<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>无权访问此应用</title>
+<style>body{margin:0;background:#0f1115;color:#e8ecf3;font:16px/1.7 -apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif}
+main{max-width:520px;margin:12vh auto;padding:28px;background:#171a21;border:1px solid #2a2f3a;border-radius:12px}
+h1{font-size:20px;margin:0 0 8px}p{color:#9aa4b2;margin:0}</style>
+<main><h1>无权访问此应用</h1>
+<p>这个应用仅对所有者开放。当前登录的身份不是所有者，以访客身份继续也无法打开。</p></main></html>`;
 }
 
 // Ownership is what keeps one bot's applications out of another bot's sidebar.
@@ -263,9 +284,21 @@ a.primary{background:#1f6feb;color:#fff}a.secondary{border:1px solid #2a2f3a;col
 // returned to a bot-scoped caller: it belongs to no bot, so it appears in no
 // bot's sidebar. Only an unscoped caller (an operator or a future fleet view)
 // sees it.
+//
+// Private applications are excluded unconditionally, scoped or not. This route
+// is unauthenticated and CORS-open, so listing a private id would leak the very
+// thing its owner asked to keep closed; and `?agent=` is not an exception
+// because that bot is the first publisher, not the owner. The platform manages
+// private applications through `/_gateway/apps`, which is control-token only.
+//
+// The exclusion test is `guardedApp`, not the raw flag: an entry that claims
+// private but has no owner is served publicly (the loader tolerates a hand-edited
+// file), so hiding it here would advertise a closure that does not exist while
+// the URL stays reachable.
 export function buildAppList(config, { updatedAt = null, agent = null, statuses = null } = {}) {
   const host = config.publicHosts[0];
   return (config.apps || [])
+    .filter(app => !guardedApp(app))
     .filter(app => agent === null || String(app.agent) === agent)
     .map(app => ({
       id: app.id,
@@ -451,16 +484,28 @@ export function createControlPlane({
     return pinnedTransportUrl || `wss://${current.hosts[0]}/_gateway/tunnel`;
   }
 
-  // Exactly the fields the platform hands back to the bot that published the
-  // application. The public key stays on the gateway: the caller published it,
-  // and the list must never read it back out.
+  // Exactly the fields the platform gets back for an application: enough to show
+  // it and to rebuild the platform's own record, and never the public key. The
+  // caller published that key, and the list must not read it back out.
+  //
+  // `owner_uid` and `visibility` are the platform's own fields echoed back. They
+  // are read from the stored entry rather than recomputed, because the entry can
+  // pre-date them: a legacy one reports no owner rather than borrowing the first
+  // publisher, and reports the visibility it will actually be served under.
   function registeredApp(app, current) {
     const urls = publicUrls(current.hosts, app.id);
     const local = app.localPort === undefined || app.localPort === null ? {} : { local_port: app.localPort };
+    const owner = app.ownerUid === undefined || app.ownerUid === null ? '' : String(app.ownerUid).trim();
     return {
       id: app.id,
       title: typeof app.title === 'string' && app.title.trim() ? app.title.trim() : app.id,
       agent: app.agent === undefined ? null : String(app.agent),
+      owner_uid: owner === '' ? null : owner,
+      // What the entry is actually served as. A hand-edited `private` with no
+      // owner cannot be enforced, and the loader deliberately keeps serving it
+      // publicly rather than refusing to start: reporting it as private here
+      // would tell the platform a closed page that is open.
+      visibility: guardedApp(app) ? 'private' : DEFAULT_VISIBILITY,
       remote_port: app.remotePort,
       url: urls[0],
       urls,
@@ -492,26 +537,68 @@ export function createControlPlane({
   }
 
   async function persistApplication(body, res) {
-    // Ownership decides whose sidebar the application appears in, so an
-    // application that declares no owner is refused here rather than registered
-    // into no one's list.
-    if (body.agent === undefined || body.agent === null || body.agent === '') return json(res, 400, { error: 'agent_required' });
     if (body.localPort !== undefined && body.localPort !== null) {
       try { port(body.localPort); } catch (error) { return json(res, 400, { error: 'invalid_local_port', message: error.message }); }
+    }
+    // The two ownership fields. Both are optional: a caller that predates
+    // ownership (the hosted node agent, or a platform release before T2) sends
+    // neither, and its registration must keep working exactly as before. An
+    // unknown value is refused rather than coerced - coerced `visibility` fails
+    // open, publishing a page its owner asked to keep closed.
+    let owner = null;
+    if (body.ownerUid !== undefined && body.ownerUid !== null) {
+      try { owner = ownerUid(body.ownerUid); } catch (error) { return json(res, 400, { error: 'invalid_owner_uid', message: error.message }); }
+    }
+    let declaredVisibility = null;
+    if (body.visibility !== undefined && body.visibility !== null) {
+      try { declaredVisibility = visibility(body.visibility); } catch (error) { return json(res, 400, { error: 'invalid_visibility', message: error.message }); }
     }
     const text = value => (typeof value === 'string' ? value.trim() : value);
     const id = text(body.id);
     const current = currentConfig();
     const apps = Array.isArray(current.config.apps) ? current.config.apps : [];
     const previous = apps.find(app => app.id === id);
-    // Registering an existing id replaces that entry, and the owner recorded here
-    // is what decides whose sidebar the application appears in. The platform
-    // proves ownership before it calls, but this is the last line of defence: a
-    // caller that forgot would otherwise move another account's application —
-    // and the port its connector is forwarding — onto itself.
-    const agent = String(body.agent).trim();
-    if (previous && String(previous.agent ?? '') !== agent) {
-      return json(res, 409, { error: 'agent_mismatch' });
+    // The caller's bot. It is never written on an update - the first publisher
+    // stays recorded (D2) - but a caller that names no owner has no other
+    // identity, so it is kept for the legacy fallback below.
+    const declaredAgent = (() => {
+      const value = text(body.agent);
+      return value === undefined || value === null || value === '' ? null : String(value);
+    })();
+    if (!previous && declaredAgent === null) return json(res, 400, { error: 'agent_required' });
+    // Registering an existing id replaces that entry, so the ownership check here
+    // is the last line of defence: the platform proves ownership before it calls,
+    // and a caller that skipped that proof would otherwise move another account's
+    // application - and the port its connector is forwarding - onto itself.
+    const previousOwner = previous && previous.ownerUid !== undefined && previous.ownerUid !== null && String(previous.ownerUid).trim() !== ''
+      ? String(previous.ownerUid).trim()
+      : null;
+    // A private entry with no owner to compare against - and no recorded owner
+    // to inherit - cannot be enforced. It would disappear from the public
+    // directory while staying reachable by URL, the most misleading combination
+    // there is, so refuse the registration rather than store it. Only this
+    // write path is strict: loading an existing gateway.json still treats such
+    // a hand-edited entry as legacy/public, because refusing it there would
+    // stop the gateway from starting.
+    if (declaredVisibility === 'private' && owner === null && previousOwner === null) {
+      return json(res, 400, { error: 'owner_required_for_private' });
+    }
+    if (previous) {
+      if (owner !== null) {
+        // A conflict exists only when both sides name an owner. An entry that
+        // predates ownership has none to compare, and the platform has already
+        // proved this caller owns it, so the request adopts the value instead:
+        // that is the migration path, and refusing it would leave every existing
+        // application permanently legacy.
+        if (previousOwner !== null && previousOwner !== owner) return json(res, 409, { error: 'owner_mismatch' });
+      } else {
+        // No owner in the request: only a caller path that has not learned about
+        // ownership looks like this. Such an entry's owner cannot be established,
+        // so fall back to the identity that path does send - the first publisher -
+        // exactly as a read path falls back when the owner field is empty §8.5.
+        if (declaredAgent === null) return json(res, 400, { error: 'agent_required' });
+        if (String(previous.agent ?? '') !== declaredAgent) return json(res, 409, { error: 'agent_mismatch' });
+      }
     }
     // An update keeps the port the running connector was told to forward, but
     // only while that port is still this application's.
@@ -564,7 +651,10 @@ export function createControlPlane({
       // An update without a title keeps the one already published, so a caller
       // that only sends the key cannot silently rename somebody's sidebar entry.
       title: text(body.title) ?? previous?.title ?? id,
-      agent,
+      // First publisher, kept across updates (D2). It is history now, not the
+      // ownership key: two bots of the same user may alternate on one id, and
+      // the one that published first stays on the record.
+      agent: previous ? previous.agent : declaredAgent,
       remotePort,
       // Same rule as the title: an update that does not name a key keeps the one
       // already registered. The caller cannot read that key back, so requiring it
@@ -593,6 +683,21 @@ export function createControlPlane({
     // told to forward.
     const localPort = body.localPort === undefined || body.localPort === null ? previous?.localPort : body.localPort;
     if (localPort !== undefined && localPort !== null) entry.localPort = localPort;
+    // Owner and visibility are sticky, and the upgrade only runs one way: an
+    // update can give a legacy entry an owner and can change the visibility it
+    // states, but a request that names neither keeps what is already there. A
+    // request that names no owner can therefore never clear one, and a published
+    // `private` application does not silently become public because some older
+    // caller did not know the field existed.
+    const entryOwner = owner ?? previousOwner;
+    if (entryOwner !== null) entry.ownerUid = entryOwner;
+    // Absent is how `public` is stored, like `maxBody`'s default: the value is
+    // only written when a caller (or the entry already) declares one, so an
+    // existing gateway.json keeps its exact shape. Anything the entry already
+    // states is preserved verbatim.
+    const previousVisibility = previous && (previous.visibility === 'public' || previous.visibility === 'private') ? previous.visibility : undefined;
+    const entryVisibility = declaredVisibility ?? previousVisibility;
+    if (entryVisibility !== undefined) entry.visibility = entryVisibility;
     const status = previous ? 'updated' : 'registered';
     const baseConfig = reassignedFrom === null
       ? current.config
@@ -691,6 +796,32 @@ export function createControlPlane({
     };
   }
 
+  // The entire access decision for one stored entry, expressed as the status
+  // nginx's auth_request forwards: 2xx allows, 401 asks for identity, 403 stops.
+  // A status is the whole contract - auth_request discards the body - so the
+  // three outcomes have to be distinguishable by code alone.
+  function guardStatus(entry, req) {
+    // An id with no entry cannot be authorized and protects no page.
+    if (!entry) return 404;
+    // Not private, or a private entry with no owner to compare against: served
+    // exactly as before. Guarding the latter would be a silent private-ing nobody
+    // could undo (§14.4), and the directory lists it as public for the same
+    // reason.
+    const owner = appOwner(entry);
+    if (!guardedApp(entry)) return 204;
+    // Only a resolving session counts. A cookie that no longer resolves is the
+    // same as no session: the visitor gets one handshake like any first-time
+    // visitor instead of being locked out by a stale token. A platform domain
+    // cookie is deliberately not relayed here - the handshake is what turns an
+    // identity into the `__Host-aid` session this decision reads.
+    const token = cookieToken(req);
+    const session = token ? store.resolve(token, { app: entry.id }) : null;
+    if (!session) return 401;
+    // A session from before the uid field existed has no uid to compare; a
+    // guest session (and an unknown one) is not the owner by definition.
+    return String(session.uid ?? '') === owner ? 204 : 403;
+  }
+
   return http.createServer(async (req, res) => {
     let url;
     try {
@@ -712,7 +843,10 @@ export function createControlPlane({
         // Probe before building, so the list reports reachability rather than a
         // constant. A probe failure is never a list failure: an unreachable
         // application is reported as offline and the request still answers 200.
-        const listed = (current.config.apps || []).filter(app => agent === null || String(app.agent) === agent);
+        // Private entries are dropped here as well so they are not probed: this
+        // is the same exclusion `buildAppList` applies, and the reason it is
+        // unconditional is documented there.
+        const listed = (current.config.apps || []).filter(app => !guardedApp(app) && (agent === null || String(app.agent) === agent));
         let statuses = null;
         try {
           statuses = await statusProbe.probeAll(listed);
@@ -744,6 +878,39 @@ export function createControlPlane({
         if (req.method === 'GET') return json(res, 200, { apps: listApplications(current) });
         if (req.method === 'POST') return await registerApplication(req, res);
         return json(res, 405, { error: 'method_not_allowed' }, { Allow: 'GET, POST' });
+      }
+
+      // The nginx auth_request target for private applications. The rendered
+      // location is `internal`, so a public request cannot use it to probe which
+      // ids are private; only nginx's subrequest reaches this branch.
+      if (path.startsWith('/_gateway/guard/')) {
+        if (req.method !== 'GET') return json(res, 405, { error: 'method_not_allowed' }, { Allow: 'GET' });
+        const entry = (current.config.apps || []).find(app => app.id === path.slice('/_gateway/guard/'.length));
+        const status = guardStatus(entry, req);
+        if (status === 204) {
+          res.writeHead(204, { 'Cache-Control': 'no-store' });
+          return res.end();
+        }
+        if (status === 404) return json(res, 404, { error: 'unknown_app' });
+        if (status === 401) return json(res, 401, { error: 'handshake_required' });
+        return json(res, 403, { error: 'not_owner' });
+      }
+
+      // The body of `error_page 403` for a private application. It is `internal`
+      // in nginx, and generic on purpose: naming the owner or the application
+      // would confirm to a stranger that the id exists.
+      if (path === '/_gateway/forbidden.html') {
+        if (req.method !== 'GET') return json(res, 405, { error: 'method_not_allowed' }, { Allow: 'GET' });
+        const page = forbiddenPage();
+        res.writeHead(403, {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Content-Length': Buffer.byteLength(page),
+          'Cache-Control': 'no-store',
+          'X-Content-Type-Options': 'nosniff',
+          'Referrer-Policy': 'no-referrer',
+          'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'",
+        });
+        return res.end(page);
       }
 
       // Internal issuance. CatsCompany calls this with the shared control
@@ -813,7 +980,12 @@ export function createControlPlane({
         const app = appId(url.searchParams.get('app') || '');
         if (!current.known.has(app)) return json(res, 404, { error: 'unknown_app' });
         const next = safeNext(url.searchParams.get('next'), app);
-        const page = choicePage(app, next);
+        // A private application has no guest path (§6.2): the page must not
+        // offer "continue as guest", because that session would be 403 at the
+        // guard immediately. It still offers the login retry, which is the only
+        // way a visitor on the wrong account can reach the owner identity.
+        const entry = (current.config.apps || []).find(item => item.id === app);
+        const page = choicePage(app, next, { privateApp: guardedApp(entry) });
         res.writeHead(200, {
           'Content-Type': 'text/html; charset=utf-8',
           'Content-Length': Buffer.byteLength(page),

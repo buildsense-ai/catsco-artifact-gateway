@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { guardedApp } from '../src/config.mjs';
 import { renderGateway } from '../src/gateway-config.mjs';
 import { inspectLease, LEASE, remotePortAvailable, retireRemotePort } from '../src/remote-ports.mjs';
 
@@ -32,13 +33,19 @@ if (second === '--list') {
   const rows = (config.apps || []).map(app => ({
     id: app.id,
     title: app.title ?? app.id,
+    // Who published it first. Not the owner: ownership moved to people, and an
+    // entry can only name one when the platform registered it.
     agent: app.agent ?? null,
-    owned: app.agent !== undefined,
+    owner: app.ownerUid ?? null,
+    // What the entry is served as, not the raw flag: a hand-edited `private`
+    // without an owner cannot be enforced and the loader serves it publicly, so
+    // reporting `private` here would describe a closed page that is open.
+    visibility: guardedApp(app) ? 'private' : 'public',
     remotePort: app.remotePort,
   }));
-  const orphans = rows.filter(row => !row.owned).map(row => row.id);
-  console.log(JSON.stringify({ apps: rows, unowned: orphans }, null, 2));
-  if (orphans.length) console.error(`warning: ${orphans.join(', ')} declare no owner and will not appear in any bot's sidebar`);
+  const legacy = rows.filter(row => row.owner === null).map(row => row.id);
+  console.log(JSON.stringify({ apps: rows, legacy }, null, 2));
+  if (legacy.length) console.error(`warning: ${legacy.join(', ')} record no owner; they are served as public and belong to whoever the platform's metadata says published them`);
   process.exit(0);
 }
 
@@ -61,7 +68,12 @@ const previous = (config.apps || []).find(app => app.id === registration.id);
 const entry = {
   id: registration.id,
   title: registration.title ?? registration.id,
-  agent: String(registration.agent),
+  // An update keeps the recorded first publisher (D2) and the ownership pair.
+  // Rebuilding the entry from the registration file alone would drop both, and
+  // dropping `visibility` is how a private application silently reopens.
+  agent: previous?.agent ?? String(registration.agent),
+  ownerUid: registration.ownerUid ?? previous?.ownerUid,
+  visibility: registration.visibility ?? previous?.visibility,
   remotePort: Number(registration.remotePort),
   publicKey: String(registration.publicKey).trim(),
   // Same rule the API applies: a registration that does not declare a body
@@ -79,6 +91,12 @@ const entry = {
   updatedAt: new Date().toISOString(),
 };
 const others = (config.apps || []).filter(app => app.id !== entry.id);
+// The same refusal the API makes: private is enforced by comparing a session
+// against an owner, so an entry that declares it without one would hide from the
+// directory while staying open by URL.
+if (entry.visibility === 'private' && !entry.ownerUid) {
+  throw new Error('A private application needs an ownerUid: without one it cannot be enforced');
+}
 if (others.some(app => app.remotePort === entry.remotePort)) throw new Error(`Port ${entry.remotePort} is already registered`);
 const entryKey = entry.publicKey.split(' ')[1];
 if (others.some(app => app.publicKey.split(' ')[1] === entryKey)) throw new Error('This key is already registered to another application');
@@ -113,4 +131,4 @@ if ((!previous || previous.remotePort !== entry.remotePort) && !await remotePort
   throw new Error(`Port ${entry.remotePort} is already listening`);
 }
 write(candidate);
-console.log(JSON.stringify({ status: replaced ? 'updated' : 'registered', id: entry.id, agent: entry.agent, remotePort: entry.remotePort }, null, 2));
+console.log(JSON.stringify({ status: replaced ? 'updated' : 'registered', id: entry.id, agent: entry.agent, owner: entry.ownerUid ?? null, visibility: entry.visibility ?? 'public', remotePort: entry.remotePort }, null, 2));

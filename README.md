@@ -1,13 +1,13 @@
 # catsco-artifact-gateway
 
-独立的轻 Artifact Gateway：把 Bot 本地 HTTP 应用经出站 443 暴露出来，不要求 Bot 用户拥有 root 或公网 IP。现有 Nginx + SSH/WSS 传输提供应用路由，control-plane 提供注册、列表和身份交换；管理员可 opt-in 同 origin 外部标注 runtime（本轮代码未部署）。
+独立的轻 Artifact Gateway：把 HTTP 应用经出站 443 暴露出来，应用跑在 Bot 自己的设备上或一台托管节点上，不要求持有者拥有 root 或公网 IP。现有 Nginx + SSH/WSS 传输提供应用路由，control-plane 提供注册、列表和身份交换；管理员可 opt-in 同 origin 外部标注 runtime（本轮代码未部署）。
 
 ## 实际链路
 
 ```text
 浏览器 HTTPS 443 → Nginx 应用路由 → Gateway loopback 转发端口
                                             ↓ SSH remote forward
-Bot 本地应用 ← OpenSSH 客户端 ← WSS 443 ← 独立 sshd + WSS adapter
+应用（Bot 设备 / 托管节点） ← OpenSSH 客户端 ← WSS 443 ← 独立 sshd + WSS adapter
 ```
 
 采用 OpenSSH 的密钥认证、服务器指纹校验和 remote forwarding，使用 `ws` 的 Node Stream API 承载二进制 SSH 流。没有自造 HTTP 多路复用协议，也不经过 CatsCompany 消息服务或模型 Relay。
@@ -16,7 +16,8 @@ Bot 本地应用 ← OpenSSH 客户端 ← WSS 443 ← 独立 sshd + WSS adapter
 - WSS adapter：普通服务用户运行，仅能连接这个 sshd，不接受任意 upstream 参数。
 - Connector：普通 Agent 用户运行。仅连指定主机、使用固定主机公钥；断线自动退避重连，认证/指纹/端口冲突失败则明确 blocked，不无限重试。
 - 每个应用独立密钥，只允许监听分配的一个 loopback 端口。
-- JSON/SQLite/应用数据保留在 Bot 本地。Gateway 不保存业务数据。
+- 应用可以跑在 Bot 的设备上，也可以跑在一台[托管节点](docs/HOSTING-NODE.md)上。两种部署走同一条隧道，网关侧配置完全一致，差别只在私钥归谁、数据落在哪。
+- JSON/SQLite/应用数据留在应用运行的那台机器上。Gateway 不保存业务数据。
 
 ## 已实测
 
@@ -51,17 +52,19 @@ node scripts/init-connector.mjs /absolute/user/state demo artifact.example.com \
   --agent "$CATSCOMPANY_BOT_UID" --title "我的看板"
 ```
 
-`--agent` 声明这个应用属于哪个 bot（从 `CATSCOMPANY_BOT_UID` 读）。它决定应用出现在谁的侧栏里：**没有声明归属的应用不会出现在任何 bot 的侧栏**。初始化会写 `registration.json`，把它交给网关侧登记：
+`--agent` 记的是**首次发布者的 bot uid**（从 `CATSCOMPANY_BOT_UID` 读）；`owner_uid` 由平台按这个 bot 的所有者推导。远端端口填 `auto` 时只生成密钥并打印待发布的 `publicKey`；拿到网关分配的端口后用同一个命令再跑一次（把 `auto` 换成端口），会在同一目录写出 `connector.json` 和 `registration.json`（`0600`，字段 `id` / `title` / `agent` / `publicKey` / `remotePort`，不含私钥），后者可直接交给 `register-app`：
 
 ```sh
-node scripts/register-app.mjs /etc/catsco-artifact-gateway/gateway.json <registration.json>
-node scripts/register-app.mjs /etc/catsco-artifact-gateway/gateway.json --list     # 查看每个应用的归属
+node scripts/register-app.mjs /etc/catsco-artifact-gateway/gateway.json /absolute/user/state/registration.json
+node scripts/register-app.mjs /etc/catsco-artifact-gateway/gateway.json --list     # 列出应用、首次发布者、owner 与可见性
 node scripts/register-app.mjs /etc/catsco-artifact-gateway/gateway.json --remove <应用id>   # 下架
 ```
 
-侧栏按 bot 取列表：`GET /api/apps?agent=<bot uid>`，只返回该 bot 的应用。
+`registration.json` 故意不写 `ownerUid` / `visibility`：平台发布的条目由平台推导所有者，这两个字段缺失时直接登记出来的是 legacy 条目（`agent` 归属 + `public`）。要所有者归属或 `private` 条目，得在文件里手动补上这两个字段。
 
-初始化生成本地私钥（不会上传）、known_hosts、connector.json，只输出登记所需公钥。管理员将公钥与应用 ID/端口绑定后：
+侧栏按用户取列表（平台 `GET /api/artifacts/apps`）；网关 `GET /api/apps?agent=<bot uid>` 只作公开兜底，返回该 bot 首次发布的应用且不含 `private`。
+
+`auto` 那一趟生成本地私钥（不会上传）并输出登记所需公钥；端口确定后的那一趟写出 `known_hosts`、`connector.json` 和 `registration.json`。应用登记完成、端口确定后：
 
 ```sh
 # 普通应用使用现有进程管理器；下面只运行连接器
@@ -84,7 +87,7 @@ node scripts/local-demo.mjs stop /absolute/user/state/connector.json
 1. 应用注册/列表/账户身份由现有 control-plane 提供。自动标注 runtime 由真实 Nginx 响应注入，见 [配置、过滤条件、SDK 导出、部署/回滚与联合 fixture](docs/ANNOTATION-RUNTIME.md)。会话 open_ref 由 CatsCo 父宿主保存、平台验证，Gateway 不读取或注入它，也不按 viewer cookie 选聊天。
 2. 不包含新 Artifact 列表 UI 或旧 Artifact 删除。旧系统保持运行。
 3. 发布者通过平台 API 注册应用，平台用 control token 调用 Gateway；管理员仍负责 runtime opt-in 与 parent allowlist。
-4. 独立双域名 `artifact.catsco.cc`、`artifact.catsco.cn` 使用 `/<app-id>/` 路径；两个域名无强制跳转，均可访问全部应用。**不是多应用浏览器安全隔离方案**：共享 origin 的 localStorage 等仍共享。只部署本仓库可信、可丢弃 demo；禁止上传任意 Agent 生成的页面。如需运行互不信任的应用，必须另行解决应用间浏览器隔离；路径本身不是隔离边界。
+4. 独立双域名 `artifact.catsco.cc`、`artifact.catsco.cn` 使用 `/<app-id>/` 路径；两个域名无强制跳转，均可访问全部应用。**不是多应用浏览器安全隔离方案**：共享 origin 的 localStorage 等仍共享。只部署本仓库可信、可丢弃 demo；禁止上传任意 Agent 生成的页面。如需运行互不信任的应用，必须另行解决应用间浏览器隔离；路径本身不是隔离边界。`private` 可见性只解决"谁能打开"某个 artifact，不是应用之间的隔离；共享 origin 的结论不变。
 5. 应用路径保留 Cookie/Set-Cookie；tunnel/control ingress 按现有规则剥离。Gateway 添加原有 CSP，并保留上游 CSP 的额外限制，runtime 不放宽它。请求体上限默认 1MB，应用可自行声明到 256MB。HTML opt-in 注入仅适用有长度、≤999999 bytes 的 UTF8/ASCII 文档；chunked/强制压缩/下载等跳过，详见 runtime 文档。
 6. SSH+WSS 会增加进程数与加密开销，尚未压力测试。每应用一个连接只是两机验证方案。
 7. 网络只需出站 443，但仍需允许 WebSocket；强制企业代理/拦截场景未验证。

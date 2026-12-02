@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { sshArgs, validateConnector } from '../src/config.mjs';
+import { ownerUid, sshArgs, validateConnector, visibility } from '../src/config.mjs';
 import { renderGateway, defaultMaxBody } from '../src/gateway-config.mjs';
 const c = { appId: 'demo', user: 'cag', host: 'example.com', sshPort: 22443, remotePort: 28191, localPort: 20171, identityFile: '/key', knownHostsFile: '/known', statusFile: '/status' };
 const g = { sshPort: 22443, user: 'cag', publicHosts: ['artifact.example.cc', 'artifact.example.cn'], hostKey: '/etc/cag/key', authorizedKeys: '/etc/cag/keys', apps: [{ id: 'demo', remotePort: 28191, publicKey: 'ssh-ed25519 AAAATEST demo' }] };
@@ -25,6 +25,29 @@ test('gateway validates application ownership', () => {
   // Ownership is optional in the schema: an application without it renders, but
   // no bot-scoped caller will ever receive it.
   assert.ok(renderGateway({ ...g, apps: [{ ...g.apps[0] }] }).locations.includes('location ^~ /demo/'));
+});
+test('owner and visibility are validated as the platform declares them', () => {
+  // The platform is the authority on ownership, so the gateway accepts the two
+  // forms a JSON caller can send and normalizes to the decimal string the config
+  // stores. Nothing here derives an owner from anything else.
+  assert.equal(ownerUid('994'), '994');
+  assert.equal(ownerUid(994), '994', 'a numeric caller is the same owner as a string one');
+  for (const value of ['0', '-1', 'bot', '', ' 994', 1.5, null, undefined]) {
+    assert.throws(() => ownerUid(value), `must reject ownerUid ${JSON.stringify(value)}`);
+  }
+  assert.equal(visibility('public'), 'public');
+  assert.equal(visibility('private'), 'private');
+  // An unknown visibility is refused instead of coerced: coercing it has a
+  // fail-open direction, where a typo publishes what its owner closed.
+  for (const value of ['PUBLIC', 'Private', 'secret', '', null, undefined, 1]) {
+    assert.throws(() => visibility(value), `must reject visibility ${JSON.stringify(value)}`);
+  }
+  // A valid private entry still renders: visibility is enforced per request by
+  // the guard route, not by refusing the configuration.
+  assert.ok(renderGateway({ ...g, controlPort: 22445, apps: [{ ...g.apps[0], ownerUid: '994', visibility: 'private' }] }).locations.includes('location ^~ /demo/'));
+  // The guard lives on the control port, so a private entry cannot be rendered
+  // into a deployment that has none: there would be nothing to authorize it.
+  assert.throws(() => renderGateway({ ...g, apps: [{ ...g.apps[0], ownerUid: '994', visibility: 'private' }] }), /control port/i);
 });
 test('each application declares its own request body ceiling, bounded by the gateway', () => {
   // Absent means the small default, so every application published before the

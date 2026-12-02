@@ -1,4 +1,4 @@
-import { appTitle, bodySize, botUid, name, port } from './config.mjs';
+import { appTitle, bodySize, botUid, guardedApp, name, ownerUid, port, visibility } from './config.mjs';
 import { retiredRemotePorts } from './remote-ports.mjs';
 import { annotationRuntime, validateAppAnnotations, runtimeHttpConfig, runtimeAssetLocations, runtimeScript, runtimeFilterAppConfig } from './annotation-runtime.mjs';
 import { webmcpRuntime, validateAppWebMcp, webmcpRuntimeAssetLocation, webmcpRuntimeScript } from './webmcp-runtime.mjs';
@@ -28,11 +28,23 @@ export function renderGateway(c) {
     if (a.agent !== undefined) botUid(a.agent);
     if (a.title !== undefined) appTitle(a.title);
     if (a.maxBody !== undefined) bodySize(a.maxBody, maxBodyCeilingBytes);
+    // Null is the same as absent, matching registration: a caller that sends
+    // null for either field is not declaring it. Any other unreadable value is
+    // refused, because a typo that renders as public publishes what its owner
+    // asked to close.
+    if (a.ownerUid !== undefined && a.ownerUid !== null) ownerUid(a.ownerUid);
+    if (a.visibility !== undefined && a.visibility !== null) visibility(a.visibility);
     if (!/^ssh-ed25519 [A-Za-z0-9+/=]+(?: [^\r\n]*)?$/.test(a.publicKey)) throw new Error('Expected ed25519 public key');
     const key = a.publicKey.split(' ')[1];
     if (keys.has(key)) throw new Error('Each application must use a distinct key');
     keys.add(key);
   }
+  const guarded = c.apps.filter(guardedApp);
+  // A private application with no control port cannot be authorized at all:
+  // the guard route lives on that port and there is no identity endpoint
+  // either. Refusing to render fails closed, instead of publishing a page its
+  // owner asked to close.
+  if (guarded.length && controlPort === null) throw new Error('Private applications require a control port');
   // Control plane routes are shared by every application, so they are rendered
   // once instead of per application. They forward the browser's own Host: the
   // control plane picks a public domain and a handshake page by suffix, and
@@ -47,6 +59,16 @@ location = /_gateway/codes { proxy_pass http://127.0.0.1:${controlPort}; proxy_s
 location ^~ /_gateway/apps { proxy_pass http://127.0.0.1:${controlPort}; proxy_set_header Host $host; proxy_set_header Cookie ""; proxy_hide_header Set-Cookie; proxy_buffering off; limit_req zone=cag_p0_control burst=10 nodelay; }
 location ^~ /_auth/ { proxy_pass http://127.0.0.1:${controlPort}; proxy_set_header Host $host; proxy_set_header Cookie ""; proxy_hide_header Set-Cookie; proxy_buffering off; limit_req zone=cag_p0_control burst=10 nodelay; }
 location ^~ /_launch/ { proxy_pass http://127.0.0.1:${controlPort}; proxy_set_header Host $host; proxy_set_header Cookie ""; proxy_buffering off; limit_req zone=cag_p0_control burst=10 nodelay; }
+# The page a private application answers with when the session is real but is
+# not the owner. It is an error_page target, so it only has to be reachable by
+# nginx: an internal location keeps it off the public host, where it would add nothing.
+location = /_gateway/forbidden.html { internal; proxy_pass http://127.0.0.1:${controlPort}; proxy_set_header Host $host; proxy_set_header Cookie ""; proxy_hide_header Set-Cookie; proxy_buffering off; limit_req zone=cag_p0_control burst=10 nodelay; }
+# The auth_request target for private applications. Being internal is what keeps
+# this off the public host: otherwise the internet could probe which ids are
+# private (401 vs 403 vs 204). No limit_req here on purpose: one page load
+# produces one subrequest per asset, so the client-facing rate limit would
+# throttle the page itself. The body is never read and the answer is a status.
+location ^~ /_gateway/guard/ { internal; proxy_pass http://127.0.0.1:${controlPort}; proxy_set_header Host $host; proxy_set_header Cookie $http_cookie; proxy_pass_request_body off; proxy_set_header Content-Length ""; proxy_buffering off; }
 `;
   return {
     sshd: `Port ${c.sshPort}\nListenAddress 127.0.0.1\nHostKey ${c.hostKey}\nPidFile /run/catsco-artifact-gateway.pid\nAuthorizedKeysFile ${c.authorizedKeys}\nAllowUsers ${c.user}\nPubkeyAuthentication yes\nAuthenticationMethods publickey\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nPermitRootLogin no\nUsePAM yes\nAllowTcpForwarding remote\nAllowStreamLocalForwarding no\nGatewayPorts no\nPermitListen ${c.apps.map(a => `127.0.0.1:${a.remotePort}`).join(' ')}\nPermitOpen none\nAllowAgentForwarding no\nX11Forwarding no\nPermitTunnel no\nPermitTTY no\nPermitUserEnvironment no\nMaxSessions 0\nMaxAuthTries 3\nMaxStartups 10:30:30\nLoginGraceTime 20\nClientAliveInterval 15\nClientAliveCountMax 2\nLogLevel VERBOSE\n`,
@@ -61,7 +83,28 @@ limit_req_zone $binary_remote_addr zone=cag_p0_requests:1m rate=50r/s;\nlimit_re
       const tags = [];
       if (runtime && (a.annotations === true || (runtime.defaultEnabled && a.annotations !== false))) tags.push(runtimeScript(runtime));
       if (webmcp && (a.webmcp === true || (webmcp.defaultEnabled && a.webmcp !== false))) tags.push(webmcpRuntimeScript(webmcp));
-      return `location = /${a.id} { return 308 /${a.id}/; }\nlocation ^~ /${a.id}/ {\n proxy_pass http://127.0.0.1:${a.remotePort}/;\n proxy_http_version 1.1;\n proxy_set_header Host $host;\n proxy_set_header Upgrade $http_upgrade;\n proxy_set_header Connection $cag_p0_upgrade;\n proxy_set_header X-Forwarded-Proto https;\n proxy_set_header X-Forwarded-For $remote_addr;\n proxy_buffering off;\n${tags.length ? runtimeFilterAppConfig(tags) : ''} proxy_read_timeout 65s;\n proxy_connect_timeout 3s;\n client_max_body_size ${a.maxBody ?? defaultMaxBody};\n limit_req zone=cag_p0_requests burst=100 nodelay;\n limit_conn cag_p0_connections 50;\n add_header Cache-Control "no-store" always;\n add_header X-Content-Type-Options "nosniff" always;\n add_header Referrer-Policy "no-referrer" always;\n add_header Content-Security-Policy "default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src ${hosts.map(h => `https://${h}/${a.id}/ wss://${h}/${a.id}/`).join(' ')}; media-src 'self' blob:; img-src 'self' data: blob:; font-src 'self' data:; frame-src ${hosts.map(h => `https://${h}/${a.id}/`).join(' ')} blob:; base-uri 'none'; form-action 'none'; worker-src 'self' blob:; object-src 'none'" always;\n}\n`;
-    }).join('')
+      return `location = /${a.id} { return 308 /${a.id}/; }\nlocation ^~ /${a.id}/ {\n${guardedApp(a) ? ` # T0 verified: auth_request coexists with the annotation sub_filter in one
+  # location, byte for byte, as long as proxy_buffering stays off, the runtime's
+  # Accept-Encoding override stays in place, and the runtime asset locations are
+  # not guarded. Do not add a buffering directive here.
+  auth_request /_gateway/guard/${a.id};
+  error_page 401 = @cag_handshake_${a.id};
+  # error_page 403 intercepts only 403s nginx itself produces, including the
+  # guard's. The upstream application's own 403 passes through unchanged because
+  # proxy_intercept_errors stays off; do not enable it to "fix" this, or the app
+  # could no longer answer a forbidden request itself.
+  error_page 403 /_gateway/forbidden.html;
+ ` : ''} proxy_pass http://127.0.0.1:${a.remotePort}/;\n proxy_http_version 1.1;\n proxy_set_header Host $host;\n proxy_set_header Upgrade $http_upgrade;\n proxy_set_header Connection $cag_p0_upgrade;\n proxy_set_header X-Forwarded-Proto https;\n proxy_set_header X-Forwarded-For $remote_addr;\n proxy_buffering off;\n${tags.length ? runtimeFilterAppConfig(tags) : ''} proxy_read_timeout 65s;\n proxy_connect_timeout 3s;\n client_max_body_size ${a.maxBody ?? defaultMaxBody};\n limit_req zone=cag_p0_requests burst=100 nodelay;\n limit_conn cag_p0_connections 50;\n add_header Cache-Control "no-store" always;\n add_header X-Content-Type-Options "nosniff" always;\n add_header Referrer-Policy "no-referrer" always;\n add_header Content-Security-Policy "default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src ${hosts.map(h => `https://${h}/${a.id}/ wss://${h}/${a.id}/`).join(' ')}; media-src 'self' blob:; img-src 'self' data: blob:; font-src 'self' data:; frame-src ${hosts.map(h => `https://${h}/${a.id}/`).join(' ')} blob:; base-uri 'none'; form-action 'none'; worker-src 'self' blob:; object-src 'none'" always;\n}\n`;
+    }).join('') + (guarded.length ? guarded.map(a => `
+# One handshake redirect per private application. "error_page 401 =" replaces the
+# 401 with this response, and next keeps the original URI; /_auth/start validates
+# it against /${a.id}/ and falls back when it is not inside the application.
+# A query string's "&" truncates next at that point, which costs deep-link
+# parameters only; the remaining path prefix is still legal and safeNext
+# re-validates it, so a long URL silently lands on the application root.
+location @cag_handshake_${a.id} {
+ return 302 /_auth/start?app=${a.id}&next=$request_uri;
+}
+`).join('') : '')
   };
 }

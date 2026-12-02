@@ -2,8 +2,15 @@
 //
 // One concept, two lifetimes: a code is a one-time ticket (seconds) that is
 // redeemed into a session ticket (days). Both are opaque random strings; the
-// server keeps only app / sub / topic / exp / used. No signature, no parsed
-// fields, no key distribution to applications.
+// server keeps only app / sub / uid / username / topic / exp / used. No
+// signature, no parsed fields, no key distribution to applications.
+//
+// `sub` stays the application-facing key (an app-scoped pseudonym). `uid` and
+// `username` are the platform identity carried alongside it so a caller can
+// line a visitor up with the platform account - an owner check, for example,
+// has nothing else to compare against. They are optional on records written by
+// older releases, which is why the viewer contract reports null instead of
+// inventing a value.
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
