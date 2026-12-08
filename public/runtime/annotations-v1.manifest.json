@@ -3,15 +3,15 @@
   "runtime_path": "/_catsco/runtime/annotations-v1.js",
   "config_attribute": "data-catsco-parent-origins",
   "source": "webapp/public/catsco-annotations.js",
-  "sha256": "11eed684fd3b8b7b10664f8f33b0978f4362976eea9febdc3f6f9a84cbe2248a",
-  "bytes": 84236,
+  "sha256": "0239396477a9a63095219154d16094a54665dbb611affca91dd40cbb6a83fed9",
+  "bytes": 86314,
   "resources": [
     {
       "filename": "annotations-v1.js",
       "runtime_path": "/_catsco/runtime/annotations-v1.js",
       "source": "webapp/public/catsco-annotations.js",
-      "sha256": "11eed684fd3b8b7b10664f8f33b0978f4362976eea9febdc3f6f9a84cbe2248a",
-      "bytes": 84236,
+      "sha256": "0239396477a9a63095219154d16094a54665dbb611affca91dd40cbb6a83fed9",
+      "bytes": 86314,
       "mime_type": "application/javascript"
     },
     {
