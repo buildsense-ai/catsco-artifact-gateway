@@ -35,11 +35,17 @@
   var TYPE_SCREENSHOT_CANCEL = 'catsco.gateway.annotation.screenshot.cancel.v1';
   var TYPE_COMPOSE = 'catsco.artifact.compose.v1';
   var TYPE_COMPOSE_ACK = 'catsco.artifact.compose.ack.v1';
+  var TYPE_REPLY = 'catsco.gateway.annotation.reply.v1';
+  var TYPE_REPLY_ACK = 'catsco.gateway.annotation.reply-ack.v1';
   var COMPOSE_CONTRACT = BRIDGE_CONTRACT;  // envelope must satisfy the host's session check
+
+  var MAX_REPLIES = 4;
+  var REPLY_TTL_MS = 30000;
 
   var CAPABILITIES = ['element', 'text', 'region'];
   var MAX_ID_CHARS = 128;
   var MAX_LABEL_CHARS = 256;
+  var MAX_NEARBY_CHARS = 256;
   var MAX_TEXT_CHARS = 2000;
   var MAX_AFFIX_CHARS = 256;
   var MAX_SELECTOR_CHARS = 512;
@@ -216,9 +222,7 @@
   function screenshotRisks() {
     var warnings = new Set();
     var nodes = Array.from(document.querySelectorAll('*'));
-    // The renderer now clones open shadow roots. Count those nodes too.
-    // Preserved roots are masked as a whole; flattened clones use ordinary
-    // control/subtree masking. Stop at the same 10,000-node budget.
+    // Count open shadow roots within the same 10,000-node budget.
     for (var i = 0; i < nodes.length; i++) {
       if (nodes.length > 10000) throw new Error('page-too-large');
       if (nodes[i].shadowRoot) {
@@ -264,32 +268,86 @@
     return Array.from(warnings);
   }
 
-  function maskScreenshotClone(clone) {
-    // Snapshot every box BEFORE mutating the clone. Keep subtree content in
-    // its layout (never textContent=''): auto-height blocks/textarea must not
-    // collapse and move the selected target. html2canvas skips opacity-zero
-    // roots entirely, including nested media and pseudo-elements.
-    var nodes = Array.from(clone.querySelectorAll('*'));
-    var masks = nodes.filter(function (node) {
-      // A cloned shadow host hides the whole boundary, including sensitive
-      // controls that document.querySelectorAll cannot see.
-      return node.shadowRoot || isSensitiveSubtreeRoot(node) || ['INPUT', 'TEXTAREA', 'SELECT'].includes(node.tagName);
-    }).map(function (node) { return { node: node, rect: node.getBoundingClientRect() }; });
-    nodes.forEach(function (node) { if (runtimeOverlay(node)) node.remove(); });
-    masks.forEach(function (entry) {
-      var node = entry.node;
-      if ('value' in node) node.value = '';
-      node.removeAttribute('value'); node.removeAttribute('placeholder');
-      if (entry.rect.width > 0 && entry.rect.height > 0) {
-        node.style.setProperty('box-sizing', 'border-box', 'important');
-        node.style.setProperty('width', entry.rect.width + 'px', 'important');
-        node.style.setProperty('height', entry.rect.height + 'px', 'important');
-        node.style.setProperty('min-width', entry.rect.width + 'px', 'important');
-        node.style.setProperty('max-width', entry.rect.width + 'px', 'important');
-        node.style.setProperty('min-height', entry.rect.height + 'px', 'important');
-        node.style.setProperty('max-height', entry.rect.height + 'px', 'important');
+  function screenshotAnchorShape(node, selector) {
+    // Removing an ignored sibling can reindex :nth-of-type() even if both
+    // candidates have the same tag and box. Check each positional segment.
+    var shape = [];
+    for (var segment of selector.split(' > ').reverse()) {
+      if (!segment.includes(':nth-of-type(')) break;
+      node = node.parentElement;
+      if (!node) return null;
+      shape.push(Array.from(node.children, child => child.tagName)
+        .filter(tag => tag !== 'HTML2CANVASPSEUDOELEMENT').join('|'));
+    }
+    return shape.join('/');
+  }
+
+  function screenshotShadowBoundaries() {
+    // Mask the outermost host, which also covers nested and slotted roots.
+    return Array.from(document.querySelectorAll('*')).filter(function (node) {
+      if (!node.shadowRoot) return false;
+      for (var parent = node.parentElement; parent; parent = parent.parentElement) {
+        if (parent.shadowRoot) return false;
       }
-      node.style.setProperty('overflow', 'hidden', 'important');
+      return true;
+    }).map(function (host) {
+      var anchors = [];
+      for (var node = host; node && node !== document.body && node !== document.documentElement; node = node.parentElement) {
+        var selector = selectorFor(node);
+        if (selector && document.querySelectorAll(selector).length === 1) {
+          anchors.push({ selector: selector, tag: node.tagName, rect: node.getBoundingClientRect(),
+            shape: screenshotAnchorShape(node, selector) });
+        }
+      }
+      return anchors;
+    });
+  }
+
+  function maskScreenshotClone(clone, shadowBoundaries) {
+    // Hide paint without changing a subtree's dimensions or overflow.
+    // html2canvas skips opacity-zero roots, including media and pseudo-elements.
+    var nodes = Array.from(clone.querySelectorAll('*'));
+    var masks = new Set();
+    var controls = new Map();
+    nodes.forEach(function (node) {
+      var isControl = ['INPUT', 'TEXTAREA', 'SELECT'].includes(node.tagName);
+      if (node.shadowRoot || isSensitiveSubtreeRoot(node) || isControl) masks.add(node);
+      if (isControl) {
+        // Scrubbing values may change an intrinsically sized control.
+        // Capture its layout size before scrubbing, in CSS coordinates.
+        var style = node.ownerDocument.defaultView.getComputedStyle(node);
+        controls.set(node, { width: style.width, height: style.height, boxSizing: style.boxSizing });
+      }
+    });
+    shadowBoundaries.forEach(function (anchors) {
+      // A custom host can be replaced or lose its selector during cloning.
+      // Fall back to a matching ancestor rather than expose a flattened root.
+      for (var anchor of anchors) {
+        var matches = clone.querySelectorAll(anchor.selector);
+        if (matches.length !== 1 || matches[0].tagName !== anchor.tag) continue;
+        if (anchor.shape === null || screenshotAnchorShape(matches[0], anchor.selector) !== anchor.shape) continue;
+        var rect = matches[0].getBoundingClientRect();
+        if (!['left', 'top', 'width', 'height'].every(key => Math.abs(rect[key] - anchor.rect[key]) <= 1)) continue;
+        masks.add(matches[0]);
+        return;
+      }
+      throw new Error('capture-failed'); // Never encode an unverified shadow boundary.
+    });
+    nodes.forEach(function (node) { if (runtimeOverlay(node)) node.remove(); });
+    masks.forEach(function (node) {
+      var size = controls.get(node);
+      if (size) {
+        node.value = '';
+        node.removeAttribute('value');
+        node.removeAttribute('placeholder');
+        if (size.boxSizing) node.style.setProperty('box-sizing', size.boxSizing, 'important');
+        for (var axis of ['width', 'height']) {
+          if (!size[axis].endsWith('px') || parseFloat(size[axis]) <= 0) continue;
+          node.style.setProperty(axis, size[axis], 'important');
+          node.style.setProperty('min-' + axis, size[axis], 'important');
+          node.style.setProperty('max-' + axis, size[axis], 'important');
+        }
+      }
       node.style.setProperty('opacity', '0', 'important');
       node.style.setProperty('visibility', 'hidden', 'important');
       node.style.setProperty('background-image', 'none', 'important');
@@ -521,12 +579,209 @@
     return selectorMatchesElement(selector, element) ? selector : null;
   }
 
+  // clippedSnippet produces one bounded, control-character-free text
+  // fragment for labels and nearby-text evidence. Whitespace collapses to
+  // single spaces so the rendered label never carries raw line breaks.
+  function clippedSnippet(text, max) {
+    var clean = String(text || '').replace(CONTROL_FORBIDDEN, ' ').replace(/\s+/g, ' ').trim();
+    if (!clean) return '';
+    if (clean.length > max) clean = clean.slice(0, Math.max(0, max - 1)) + '\u2026';
+    return clean;
+  }
+
+  // These styles can suppress the entire subtree. Treat explicit clipping
+  // conservatively: a text range's layout rect does not account for a clip.
+  function hidesSnippetSubtree(element, style) {
+    return element.hasAttribute('hidden') || style.display === 'none' || style.opacity === '0'
+      || style.contentVisibility === 'hidden' || (style.clip && style.clip !== 'auto')
+      || (style.clipPath && style.clipPath !== 'none');
+  }
+
+  function hasTransformedSnippetCoordinates(style) {
+    return [style.transform, style.scale, style.rotate, style.perspective, style.offsetPath]
+      .some(value => value && value !== 'none')
+      || (style.zoom && !['1', '100%', 'normal'].includes(style.zoom));
+  }
+
+  function snippetClip(element, style, clip, transformed) {
+    if (style.display === 'contents') return clip;
+    var clipX = ['hidden', 'clip', 'scroll', 'auto'].includes(style.overflowX || style.overflow);
+    var clipY = ['hidden', 'clip', 'scroll', 'auto'].includes(style.overflowY || style.overflow);
+    if (!clipX && !clipY) return clip;
+    // Client dimensions are untransformed. When an overflow box or one of
+    // its ancestors transforms, omit its text instead of guessing the clip.
+    if (transformed) return null;
+    var bounds = element.getBoundingClientRect();
+    var left = bounds.left + element.clientLeft;
+    var top = bounds.top + element.clientTop;
+    return {
+      left: clipX ? Math.max(clip.left, left) : clip.left,
+      right: clipX ? Math.min(clip.right, left + element.clientWidth) : clip.right,
+      top: clipY ? Math.max(clip.top, top) : clip.top,
+      bottom: clipY ? Math.min(clip.bottom, top + element.clientHeight) : clip.bottom,
+    };
+  }
+
+  // Read rendered DOM text while keeping sensitive subtrees out of both the
+  // label and neighbouring context. deep=false reads only direct text.
+  var TEXT_WALK_BUDGET = 500;
+  function elementTextSnippet(element, max, deep) {
+    if (!element?.isConnected || isSensitiveSubtreeRoot(element)) return '';
+    var range = element.ownerDocument.createRange();
+    if (typeof range.getClientRects !== 'function') return '';
+    var text = '';
+    var budget = TEXT_WALK_BUDGET;
+    var clip = { left: 0, top: 0, right: window.innerWidth, bottom: window.innerHeight };
+    var ancestors = [];
+    for (var ancestor = element.parentElement; ancestor; ancestor = ancestor.parentElement) {
+      if (--budget <= 0) return '';
+      ancestors.push(ancestor);
+    }
+    var transformed = false;
+    while (ancestors.length) {
+      var ancestor = ancestors.pop();
+      var ancestorStyle = window.getComputedStyle(ancestor);
+      if (hidesSnippetSubtree(ancestor, ancestorStyle)) return '';
+      transformed = transformed || hasTransformedSnippetCoordinates(ancestorStyle);
+      clip = snippetClip(ancestor, ancestorStyle, clip, transformed);
+      if (!clip) return '';
+    }
+    function walk(node, parentClip, transformed) {
+      var style = window.getComputedStyle(node);
+      if (hidesSnippetSubtree(node, style)) return;
+      transformed = transformed || hasTransformedSnippetCoordinates(style);
+      var textClip = snippetClip(node, style, parentClip, transformed);
+      if (!textClip || textClip.left >= textClip.right || textClip.top >= textClip.bottom) return;
+      // Descendants may explicitly override inherited visibility.
+      var visible = style.visibility !== 'hidden' && style.visibility !== 'collapse';
+      for (var child = node.firstChild; child && budget > 0 && text.length <= max; child = child.nextSibling) {
+        budget -= 1;
+        if (child.nodeType === 3 && visible && child.data.trim()) {
+          range.selectNodeContents(child);
+          var rects = Array.from(range.getClientRects());
+          // A range may span several lines. Only quote the node if all of
+          // its text fits; intersection alone can leak a clipped suffix.
+          if (rects.length && rects.every(rect => (
+            rect.width > 0 && rect.height > 0
+            && rect.left >= textClip.left && rect.left + rect.width <= textClip.right
+            && rect.top >= textClip.top && rect.top + rect.height <= textClip.bottom
+          ))) {
+            text += (text ? ' ' : '') + child.data;
+          }
+        } else if (deep && child.nodeType === 1 && !isSensitiveSubtreeRoot(child)) {
+          walk(child, textClip, transformed);
+        }
+      }
+    }
+    walk(element, clip, transformed);
+    return clippedSnippet(text, max);
+  }
+
+  // semanticClass picks one meaningful class token, dropping CSS-module
+  // hashes (e.g. "styles_x1y2z" -> "styles") and opaque abbreviations.
+  function semanticClass(element) {
+    var className = typeof element.className === 'string' ? element.className : '';
+    if (!className) return '';
+    var words = className.split(/[\s_-]+/)
+      .map(function (token) { return token.replace(/[A-Z0-9]{5,}.*$/, ''); })
+      .filter(function (token) { return token.length > 2 && !/^[a-z]{1,2}$/.test(token); });
+    return words.slice(0, 2).join(' ');
+  }
+
+  // linkHref keeps only origin + pathname: query and fragment regularly
+  // carry signed URLs, reset tokens and tracking params that must not ride
+  // a label sent to the agent or the server.
+  function linkHref(element) {
+    var raw = element.getAttribute && element.getAttribute('href');
+    if (!raw || typeof raw !== 'string') return '';
+    var url;
+    try {
+      url = new URL(raw, document.baseURI);
+    } catch (error) {
+      return '';
+    }
+    if (url.protocol !== 'https:' && url.protocol !== 'http:') return '';
+    return clippedSnippet(url.origin + url.pathname, 64);
+  }
+
+  // elementLabel describes the element the way a reviewer would speak of it
+  // ("button \"Submit\"", 'link "Docs"'), so agents that cannot reach the
+  // app's DOM still know what was pointed at. The tag/id selector evidence
+  // remains in the target; this label is the human-facing description.
   function elementLabel(element) {
     if (!element || element.nodeType !== 1) return '';
     var tag = element.tagName.toLowerCase();
-    var descriptor = element.id ? tag + '#' + cssEscapeFragment(element.id) : tag;
-    if (descriptor.length > MAX_LABEL_CHARS) descriptor = descriptor.slice(0, MAX_LABEL_CHARS);
-    return descriptor;
+    var label = '';
+    var aria = clippedSnippet(element.getAttribute && element.getAttribute('aria-label'), 64);
+    var text;
+
+    if (tag === 'button') {
+      label = aria ? 'button [' + aria + ']'
+        : (text = elementTextSnippet(element, 60, true)) ? 'button "' + text + '"'
+        : element.id ? 'button#' + cssEscapeFragment(element.id) : 'button';
+    } else if (tag === 'a') {
+      text = elementTextSnippet(element, 60, true);
+      var href = linkHref(element);
+      label = text ? 'link "' + text + '"' : href ? 'link to ' + href
+        : element.id ? 'link#' + cssEscapeFragment(element.id) : 'link';
+    } else if (tag === 'input' || tag === 'textarea' || tag === 'select') {
+      // Never read .value: the SDK does not exfiltrate field contents.
+      var placeholder = clippedSnippet(element.getAttribute && element.getAttribute('placeholder'), 60);
+      var name = clippedSnippet(element.getAttribute && element.getAttribute('name'), 48);
+      label = placeholder ? tag + ' "' + placeholder + '"'
+        : name ? tag + ' [' + name + ']'
+        : element.id ? tag + '#' + cssEscapeFragment(element.id)
+        : tag;
+    } else if (/^h[1-6]$/.test(tag)) {
+      text = elementTextSnippet(element, 64, true);
+      label = text ? tag + ' "' + text + '"' : tag;
+    } else if (tag === 'img') {
+      var alt = clippedSnippet(element.getAttribute && element.getAttribute('alt'), 60);
+      label = alt ? 'image "' + alt + '"' : 'image';
+    } else if (tag === 'video' || tag === 'audio' || tag === 'canvas' || tag === 'iframe' || tag === 'svg') {
+      label = tag;
+    } else if (aria) {
+      label = tag + ' [' + aria + ']';
+    } else if (element.getAttribute && element.getAttribute('role')) {
+      label = clippedSnippet(element.getAttribute('role'), 48) || tag;
+    } else {
+      text = elementTextSnippet(element, 60, false);
+      if (text) {
+        label = tag + ' "' + text + '"';
+      } else {
+        var classes = semanticClass(element);
+        label = classes ? tag + '.' + classes.split(' ')[0]
+          : element.id ? tag + '#' + cssEscapeFragment(element.id)
+          : tag;
+      }
+    }
+    if (label.length > MAX_LABEL_CHARS) label = label.slice(0, MAX_LABEL_CHARS);
+    return label;
+  }
+
+  // nearbyTextSnippet gives the agent the readable context around the
+  // pointed element: its own text plus short quotes of the siblings before
+  // and after. Siblings inside sensitive subtrees are skipped per node, so
+  // a neighbouring password field never leaks into the evidence.
+  function nearbyTextSnippet(element) {
+    var parts = [];
+    // Deep-walked text prunes sensitive descendants, so a sensitive node
+    // nested inside the pointed element or its siblings cannot leak into
+    // the evidence.
+    var own = elementTextSnippet(element, 100, true);
+    if (own) parts.push('"' + own + '"');
+    var prev = element.previousElementSibling;
+    if (prev && prev.nodeType === 1 && !isSensitiveSubtreeRoot(prev)) {
+      var prevText = elementTextSnippet(prev, 40, true);
+      if (prevText) parts.unshift('[before: "' + prevText + '"]');
+    }
+    var next = element.nextElementSibling;
+    if (next && next.nodeType === 1 && !isSensitiveSubtreeRoot(next)) {
+      var nextText = elementTextSnippet(next, 40, true);
+      if (nextText) parts.push('[after: "' + nextText + '"]');
+    }
+    var joined = parts.join(' ');
+    return joined.length > MAX_NEARBY_CHARS ? joined.slice(0, MAX_NEARBY_CHARS) : joined;
   }
 
   function textLabel(text) {
@@ -645,14 +900,29 @@
     style = document.createElement('style');
     style.id = 'catsco-annotation-style';
     style.textContent = [
+      '.catsco-annotation-select-surface{touch-action:none!important;}',
+      '.catsco-annotation-select-surface,.catsco-annotation-select-surface *{cursor:crosshair!important;user-select:none!important;}',
+      '.catsco-annotation-select-surface iframe{pointer-events:none!important;}',
       '.catsco-annotation-overlay{position:fixed;inset:0;z-index:2147483646;pointer-events:none;}',
       '.catsco-annotation-highlight{position:fixed;pointer-events:none;border:2px solid #6366f1;',
       'background:rgba(99,102,241,0.15);border-radius:3px;z-index:2147483647;}',
+      '.catsco-annotation-select-surface .catsco-annotation-highlight{box-sizing:border-box;',
+      'border-color:#16836d;background:transparent;border-radius:2px;}',
+      '@media (prefers-color-scheme:dark){.catsco-annotation-select-surface .catsco-annotation-highlight{border-color:#29bc95;}}',
+      '.catsco-annotation-select-surface .catsco-annotation-highlight[data-dragging]{background:rgba(41,188,149,0.08);}',
       '.catsco-annotation-region{position:fixed;pointer-events:none;border:2px dashed #6366f1;',
       'background:rgba(99,102,241,0.12);z-index:2147483647;}',
       '.catsco-annotation-badge{position:fixed;top:8px;left:50%;transform:translateX(-50%);',
       'padding:4px 12px;border-radius:999px;background:#312e81;color:#fff;font:12px/1.6 sans-serif;',
       'z-index:2147483647;pointer-events:none;}',
+      '.catsco-annotation-select-surface .catsco-annotation-badge{box-sizing:border-box;max-width:calc(100% - 24px);',
+      'width:max-content;background:#252528;color:#fafafa;text-align:center;}',
+      '.catsco-annotation-reply{position:fixed;pointer-events:none;border:2px solid #0ea5e9;',
+      'background:rgba(14,165,233,0.12);border-radius:3px;z-index:2147483646;',
+      'box-shadow:0 0 0 1px rgba(14,165,233,0.35);}',
+      '.catsco-annotation-reply-note{position:fixed;pointer-events:none;max-width:280px;',
+      'padding:4px 10px;border-radius:6px;background:#0c4a6e;color:#fff;',
+      'font:12px/1.5 sans-serif;z-index:2147483646;white-space:pre-wrap;}',
     ].join('');
     (document.head || document.documentElement).appendChild(style);
     return style;
@@ -667,6 +937,7 @@
     highlight.style.display = 'none';
     var badge = document.createElement('div');
     badge.className = 'catsco-annotation-badge';
+    badge.setAttribute('role', 'status');
     overlay.appendChild(highlight);
     document.body.appendChild(overlay);
     document.body.appendChild(badge);
@@ -674,12 +945,13 @@
       highlight: highlight,
       badge: badge,
       overlay: overlay,
-      setHighlight(rect) {
+      setHighlight(rect, dragging = false) {
         if (!rect) {
           highlight.style.display = 'none';
           return;
         }
         highlight.style.display = 'block';
+        highlight.toggleAttribute('data-dragging', dragging);
         highlight.style.left = rect.left + 'px';
         highlight.style.top = rect.top + 'px';
         highlight.style.width = rect.width + 'px';
@@ -730,6 +1002,7 @@
       rendering: false,
       documentEpoch: 0,
       composeRequests: new Map(),
+      replyOverlays: new Map(), // request_id -> {box, note, timer}
     };
 
     function post(message) {
@@ -865,6 +1138,7 @@
       // Same path/revision still invalidates viewport geometry, including
       // an already completed screenshot. Host page handler revokes target.
       sendPageChanged();
+      repositionReplies();
     }
 
     function onScreenshotRequest(payload) {
@@ -913,12 +1187,13 @@
         // The verified bundle is called directly; the application global is
         // irrelevant here (and may be absent, which is the normal case).
         if (typeof renderer !== 'function') throw new Error('renderer-unavailable');
+        var shadowBoundaries = screenshotShadowBoundaries();
         return renderer(document.documentElement, {
           x: env.scrollX, y: env.scrollY, width: env.width, height: env.height,
           windowWidth: env.width, windowHeight: env.height, scrollX: env.scrollX, scrollY: env.scrollY,
           scale: scale, backgroundColor: '#ffffff', allowTaint: false, useCORS: false,
           logging: false, imageTimeout: 5000, removeContainer: true,
-          ignoreElements: runtimeOverlay, onclone: maskScreenshotClone,
+          ignoreElements: runtimeOverlay, onclone: function (clone) { maskScreenshotClone(clone, shadowBoundaries); },
         });
       }).then(function (bitmap) {
         if (!current()) throw new Error('stale-document');
@@ -957,6 +1232,8 @@
       if (elementId) target.element_id = elementId;
       var selector = selectorFor(element);
       if (selector) target.selector = selector;
+      var nearby = nearbyTextSnippet(element);
+      if (nearby) target.nearby_text = nearby;
       var rect = element.getBoundingClientRect();
       if (rect && rect.width > 0 && rect.height > 0) {
         var visibleRect = normalizedViewportRect(rect);
@@ -1013,7 +1290,7 @@
     }
 
     var modeHints = {
-      select: '点击元素或拖拽框选，然后在旁边填写批注；Esc 退出',
+      select: '点击元素或拖框选择，Esc 退出',
       element: '元素标注：点击要标注的元素',
       text: '文本标注：选中要标注的文本',
       region: '区域标注：拖拽框选一个区域',
@@ -1033,6 +1310,7 @@
       state.lastElement = null;
       state.regionDrag = null;
       if (state.selectGesture) state.suppressNextClick = true;
+      if (state.selectGesture) releaseGesturePointer(state.selectGesture);
       state.selectGesture = null;
       state.selectionRect = null;
     }
@@ -1047,6 +1325,7 @@
     }
 
     function handleMode(mode) {
+      document.documentElement.classList.toggle('catsco-annotation-select-surface', mode === 'select');
       if (state.mode !== mode) { clearSelection(); invalidateScreenshot(); }
       state.mode = mode;
       teardownOverlay();
@@ -1057,6 +1336,7 @@
 
     function showSelectionRect(rect) {
       state.selectionRect = rect;
+      activeOverlay().setBadge('');
       activeOverlay().setHighlight({
         left: rect.x * window.innerWidth, top: rect.y * window.innerHeight,
         width: rect.width * window.innerWidth, height: rect.height * window.innerHeight,
@@ -1068,7 +1348,42 @@
       event.stopImmediatePropagation();
     }
 
+    function selectableElementBounds(element) {
+      if (!(element instanceof Element) || !element.isConnected || isSensitiveSubtreeRoot(element)
+        || ['HTML', 'BODY', 'IFRAME', 'FRAME', 'EMBED', 'OBJECT'].includes(element.tagName)) return null;
+      var bounds = element.getBoundingClientRect();
+      var visible = normalizedViewportRect(bounds);
+      // Large layout surfaces can still be marked with an explicit drag.
+      return visible && visible.width * visible.height < 0.65 ? bounds : null;
+    }
+
+    var suppressCompatibilityMouse = false;
+    var mousePointer = null;
+
+    function releaseGesturePointer(gesture) {
+      try { gesture.pointerTarget?.releasePointerCapture?.(gesture.pointerId); } catch (error) { /* capture already lost */ }
+    }
+
+    function cancelGesture(event) {
+      var gesture = state.selectGesture;
+      if (!gesture && !state.regionDrag) return;
+      if (event && Number.isFinite(event.pointerId) && Number.isFinite(gesture?.pointerId)
+        && event.pointerId !== gesture.pointerId) return;
+      state.selectGesture = null;
+      state.regionDrag = null;
+      state.suppressNextClick = true;
+      if (gesture) releaseGesturePointer(gesture);
+      if (state.overlay) {
+        state.overlay.setHighlight(null);
+        state.overlay.setBadge(modeHints[state.mode] || '');
+      }
+    }
+
     function onSelectStart(event) {
+      if (event.type === 'mousedown' && suppressCompatibilityMouse) {
+        if (state.mode === 'select' || state.suppressNextClick) consumeGestureEvent(event);
+        return;
+      }
       // A new ordinary gesture cannot accidentally inherit a canceled
       // annotation's pending click suppression after mode has turned off.
       state.suppressNextClick = false;
@@ -1079,7 +1394,11 @@
         startX: event.clientX, startY: event.clientY, element: event.target,
         session: state.session, request: state.connectRequestId, page: currentPage(revision),
       };
-      activeOverlay().setBadge(modeHints.select);
+      if (event.type === 'mousedown' && mousePointer) {
+        state.selectGesture.pointerId = mousePointer.id;
+        state.selectGesture.pointerTarget = mousePointer.target;
+        try { mousePointer.target.setPointerCapture?.(mousePointer.id); } catch (error) { /* pointer already released */ }
+      }
     }
 
     function onSelectMove(event) {
@@ -1090,7 +1409,7 @@
       activeOverlay().setHighlight({
         left: Math.min(gesture.startX, event.clientX), top: Math.min(gesture.startY, event.clientY),
         width: Math.abs(event.clientX - gesture.startX), height: Math.abs(event.clientY - gesture.startY),
-      });
+      }, true);
     }
 
     function onSelectEnd(event) {
@@ -1098,6 +1417,7 @@
       consumeGestureEvent(event);
       var gesture = state.selectGesture;
       state.selectGesture = null;
+      releaseGesturePointer(gesture);
       state.suppressNextClick = true;
       var page = currentPage(revision);
       if (!page || !gesture.page || gesture.session !== state.session || gesture.request !== state.connectRequestId
@@ -1113,15 +1433,43 @@
         if (rect) emitRegion(rect); // a zero-area drag is not an element click
         return;
       }
-      var element = gesture.element;
-      if (element instanceof Element && element.isConnected) emitElement(element);
+      if (selectableElementBounds(gesture.element)) emitElement(gesture.element);
+      else activeOverlay().setHighlight(null);
     }
 
     function onPointerControl(event) {
-      // Pointer events precede mouse events in browsers. Block app pointer
-      // handlers as well, while mouse events resolve the one gesture.
-      if (state.mode === 'select' || (event.type === 'pointerup' && state.suppressNextClick)) {
-        event.stopImmediatePropagation();
+      if (event.type === 'pointerdown' && state.mode !== 'select') {
+        suppressCompatibilityMouse = false;
+        state.suppressNextClick = false;
+      }
+      if (event.type === 'pointerdown' && event.pointerType === 'mouse') suppressCompatibilityMouse = false;
+      if (state.mode !== 'select') return;
+      // Mouse keeps its compatibility mousedown path, with capture acquired
+      // there. Touch and pen use pointer coordinates for the whole gesture.
+      event.stopImmediatePropagation();
+      if (!event.pointerType) return;
+      if (event.pointerType === 'mouse') {
+        if (event.type === 'pointerdown') mousePointer = { id: event.pointerId, target: event.target };
+        else if (event.type === 'pointerup' && state.selectGesture?.pointerId === event.pointerId) {
+          onSelectEnd(event);
+          suppressCompatibilityMouse = true;
+          mousePointer = null;
+        }
+        return;
+      }
+      event.preventDefault();
+      suppressCompatibilityMouse = true;
+      if (event.type === 'pointerdown') {
+        if (state.selectGesture || event.isPrimary === false) return;
+        onSelectStart(event);
+        if (state.selectGesture) {
+          state.selectGesture.pointerId = event.pointerId;
+          state.selectGesture.pointerTarget = event.target;
+          try { event.target.setPointerCapture?.(event.pointerId); } catch (error) { /* detached target */ }
+        }
+      } else if (state.selectGesture?.pointerId === event.pointerId) {
+        if (event.type === 'pointermove') onSelectMove(event);
+        else if (event.type === 'pointerup') onSelectEnd(event);
       }
     }
 
@@ -1138,8 +1486,9 @@
         state.lastElement = null;
         return;
       }
-      state.lastElement = element;
-      state.overlay.setHighlight(element.getBoundingClientRect());
+      var bounds = state.mode === 'select' ? selectableElementBounds(element) : element.getBoundingClientRect();
+      state.lastElement = bounds ? element : null;
+      state.overlay.setHighlight(bounds);
     }
 
     function onClick(event) {
@@ -1159,6 +1508,7 @@
         state.overlay.setBadge('敏感控件不可标注');
         return;
       }
+      if (state.mode === 'select' && !selectableElementBounds(event.target)) return;
       emitElement(event.target);
     }
 
@@ -1239,7 +1589,7 @@
     }
 
     function onKeydown(event) {
-      if (event.key !== 'Escape') return;
+      if (event.key !== 'Escape' || event.isComposing || event.keyCode === 229) return;
       if (state.mode === 'select') {
         consumeGestureEvent(event);
         invalidateScreenshot();
@@ -1263,8 +1613,136 @@
       // page. A stale selection must not be submitted with a newer revision.
       teardownOverlay();
       clearSelection();
+      // Point-backs were anchored against the previous document; they are
+      // meaningless on a new page.
+      clearReplies();
       if (state.mode !== 'off') activeOverlay().setBadge(modeHints[state.mode] || '');
       sendPageChanged();
+    }
+
+    // ---- Agent point-back (reply.v1) ----
+    // The agent names a target captured earlier (element_id / selector) or
+    // a viewport region; the SDK resolves it inside the app DOM and draws a
+    // passive highlight the user can see. Reply overlays never intercept
+    // input and expire on their own.
+    function dropReply(requestId) {
+      var entry = state.replyOverlays.get(requestId);
+      if (!entry) return;
+      state.replyOverlays.delete(requestId);
+      if (entry.timer) clearTimeout(entry.timer);
+      if (entry.box) entry.box.remove();
+      if (entry.note) entry.note.remove();
+    }
+
+    function clearReplies() {
+      Array.from(state.replyOverlays.keys()).forEach(dropReply);
+    }
+
+    // Locate the element for element_id / selector. element_id is resolved
+    // by exact attribute or DOM id match (querySelectorAll would need CSS
+    // escaping for arbitrary id bytes; an exact-compare scan cannot be
+    // tricked into matching another element).
+    function resolveReplyElement(target) {
+      if (target.element_id) {
+        var byId = document.getElementById(target.element_id);
+        if (byId) return byId;
+        var marked = document.querySelectorAll('[data-catsco-annotation-id]');
+        for (var i = 0; i < marked.length; i++) {
+          if (marked[i].getAttribute('data-catsco-annotation-id') === target.element_id) return marked[i];
+        }
+      }
+      if (target.selector) {
+        try {
+          var found = document.querySelector(target.selector);
+          if (found) return found;
+        } catch (error) {
+          return null;
+        }
+      }
+      return null;
+    }
+
+    function replyTargetRect(target) {
+      var element = resolveReplyElement(target);
+      if (element && typeof element.getBoundingClientRect === 'function') {
+        var rect = element.getBoundingClientRect();
+        if (rect && rect.width > 0 && rect.height > 0) {
+          return { left: rect.left, top: rect.top, width: rect.width, height: rect.height };
+        }
+      }
+      // Fall back to the viewport-normalized region the agent supplied.
+      if (target.rect && target.coordinate_space === 'viewport') {
+        return {
+          left: target.rect.x * window.innerWidth,
+          top: target.rect.y * window.innerHeight,
+          width: target.rect.width * window.innerWidth,
+          height: target.rect.height * window.innerHeight,
+        };
+      }
+      return null;
+    }
+
+    function paintReplyOverlay(entry, rect) {
+      entry.box.style.left = rect.left + 'px';
+      entry.box.style.top = rect.top + 'px';
+      entry.box.style.width = rect.width + 'px';
+      entry.box.style.height = rect.height + 'px';
+      if (entry.note) {
+        var noteTop = rect.top - 34;
+        if (noteTop < 4) noteTop = rect.top + rect.height + 6;
+        entry.note.style.left = Math.max(4, rect.left) + 'px';
+        entry.note.style.top = noteTop + 'px';
+      }
+    }
+
+    // position:fixed rects go stale the moment the frame scrolls or
+    // resizes. Re-resolve each live reply target so the highlight tracks
+    // the element; targets that stopped resolving are dropped.
+    function repositionReplies() {
+      Array.from(state.replyOverlays.entries()).forEach(function (pair) {
+        var rect = replyTargetRect(pair[1].target);
+        if (!rect) {
+          dropReply(pair[0]);
+          return;
+        }
+        paintReplyOverlay(pair[1], rect);
+      });
+    }
+
+    function onReply(payload) {
+      var requestId = typeof payload.request_id === 'string' ? payload.request_id : '';
+      var target = isPlainObject(payload.target) ? payload.target : null;
+      var rect = target ? replyTargetRect(target) : null;
+      post({
+        type: TYPE_REPLY_ACK,
+        contract_version: BRIDGE_CONTRACT,
+        session_id: state.session,
+        request_id: requestId,
+        resolved: Boolean(rect),
+        reason: rect ? '' : 'target-unresolved',
+      });
+      if (!rect || !requestId) return;
+
+      dropReply(requestId);
+      if (state.replyOverlays.size >= MAX_REPLIES) {
+        dropReply(state.replyOverlays.keys().next().value);
+      }
+      ensureStyleContainer();
+      var box = document.createElement('div');
+      box.className = 'catsco-annotation-reply';
+      var note = null;
+      var noteText = clippedSnippet(payload.note, MAX_LABEL_CHARS);
+      if (noteText) {
+        note = document.createElement('div');
+        note.className = 'catsco-annotation-reply-note';
+        note.textContent = noteText;
+      }
+      var entry = { box: box, note: note, target: target, timer: null };
+      paintReplyOverlay(entry, rect);
+      document.body.appendChild(box);
+      if (note) document.body.appendChild(note);
+      entry.timer = setTimeout(function () { dropReply(requestId); }, REPLY_TTL_MS);
+      state.replyOverlays.set(requestId, entry);
     }
 
     function onMessage(event) {
@@ -1292,6 +1770,7 @@
           // send mode from its ready callback, which must not be overwritten.
           handleMode('off');
           clearSelection();
+          clearReplies();
         }
         state.session = payload.session_id;
         state.connectRequestId = payload.request_id;
@@ -1309,12 +1788,14 @@
           handleMode(payload.mode);
         }
       }
+      if (payload.type === TYPE_REPLY) { onReply(payload); return; }
     }
 
     function onPageHide() {
       invalidateScreenshot();
       handleMode('off');
       clearSelection();
+      clearReplies();
       state.session = null;
       state.connectRequestId = null;
     }
@@ -1324,7 +1805,11 @@
     registerInstance(onUrlChanged);
 
     document.addEventListener('pointerdown', onPointerControl, true);
+    document.addEventListener('pointermove', onPointerControl, true);
     document.addEventListener('pointerup', onPointerControl, true);
+    document.addEventListener('pointercancel', cancelGesture, true);
+    document.addEventListener('lostpointercapture', cancelGesture, true);
+    window.addEventListener('blur', cancelGesture);
     document.addEventListener('mousedown', onSelectStart, true);
     document.addEventListener('mousemove', onSelectMove, true);
     document.addEventListener('mouseup', onSelectEnd, true);
@@ -1377,10 +1862,16 @@
         invalidateScreenshot();
         state.disposed = true;
         state.mode = 'off';
+        document.documentElement.classList.remove('catsco-annotation-select-surface');
         teardownOverlay();
         clearSelection();
+        clearReplies();
         document.removeEventListener('pointerdown', onPointerControl, true);
+        document.removeEventListener('pointermove', onPointerControl, true);
         document.removeEventListener('pointerup', onPointerControl, true);
+        document.removeEventListener('pointercancel', cancelGesture, true);
+        document.removeEventListener('lostpointercapture', cancelGesture, true);
+        window.removeEventListener('blur', cancelGesture);
         document.removeEventListener('mousedown', onSelectStart, true);
         document.removeEventListener('mousemove', onSelectMove, true);
         document.removeEventListener('mouseup', onSelectEnd, true);
@@ -1465,6 +1956,8 @@
       screenshotCancel: TYPE_SCREENSHOT_CANCEL,
       compose: TYPE_COMPOSE,
       composeAck: TYPE_COMPOSE_ACK,
+      reply: TYPE_REPLY,
+      replyAck: TYPE_REPLY_ACK,
     },
   };
   bootstrapAttribute(originsAttribute);
