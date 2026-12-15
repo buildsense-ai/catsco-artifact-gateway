@@ -1,0 +1,3 @@
+# Runtime manifests and the browser SRI checks require byte-for-byte matches.
+public/runtime/annotations-v1.* text eol=lf
+public/runtime/html2canvas* text eol=lf
