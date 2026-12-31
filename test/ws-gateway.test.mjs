@@ -56,7 +56,7 @@ test('the tunnel limit defaults to the shared ceiling, not a per-account quota',
   // The pool is global: the tunnel URL carries no identity, so the only thing the
   // adapter can count is every connection it holds.
   assert.equal(tunnelMaxConnections(undefined), DEFAULT_TUNNEL_MAX_CONNECTIONS);
-  assert.equal(DEFAULT_TUNNEL_MAX_CONNECTIONS, 160);
+  assert.equal(DEFAULT_TUNNEL_MAX_CONNECTIONS, 320);
 });
 
 test('the tunnel limit is configurable and rejects nonsense', () => {

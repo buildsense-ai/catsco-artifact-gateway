@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { ownerUid, sshArgs, validateConnector, visibility } from '../src/config.mjs';
+import { DEFAULT_TUNNEL_MAX_CONNECTIONS, ownerUid, sshArgs, validateConnector, visibility } from '../src/config.mjs';
 import { renderGateway, defaultMaxBody } from '../src/gateway-config.mjs';
 const c = { appId: 'demo', user: 'cag', host: 'example.com', sshPort: 22443, remotePort: 28191, localPort: 20171, identityFile: '/key', knownHostsFile: '/known', statusFile: '/status' };
 const g = { sshPort: 22443, user: 'cag', publicHosts: ['artifact.example.cc', 'artifact.example.cn'], hostKey: '/etc/cag/key', authorizedKeys: '/etc/cag/keys', apps: [{ id: 'demo', remotePort: 28191, publicKey: 'ssh-ed25519 AAAATEST demo' }] };
@@ -125,12 +125,13 @@ test('the tunnel uses its own connection and burst budgets sized for multi-app h
   const tunnelReq = tunnelBlock.match(/limit_req zone=(\w+) burst=(\d+)/);
   const appConn = appBlock.match(/limit_conn (\w+) (\d+);/);
   assert.equal(tunnelConn?.[1], 'cag_p0_tunnel_connections');
-  assert.equal(tunnelConn?.[2], '200');
+  assert.equal(tunnelConn?.[2], '160');
   assert.equal(tunnelReq?.[1], 'cag_p0_tunnel_requests');
   assert.equal(tunnelReq?.[2], '100');
   assert.equal(appConn?.[1], 'cag_p0_connections');
   assert.equal(appConn?.[2], '50');
   assert.ok(Number(tunnelConn[2]) >= Number(appConn[2]));
+  assert.ok(Number(tunnelConn[2]) < DEFAULT_TUNNEL_MAX_CONNECTIONS, 'a single source IP must not be able to exhaust the global ws-gateway pool');
 });
 
 test('bulk application traffic cannot starve the endpoints that open an application', () => {

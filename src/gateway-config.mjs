@@ -77,10 +77,11 @@ location ^~ /_gateway/guard/ { internal; proxy_pass http://127.0.0.1:${controlPo
 # Three zones on purpose: bulk application traffic, browser identity/launch
 # endpoints, and long-lived bot tunnel transports must not starve one another.
 # A multi-artifact host or shared NAT egress holds dozens of persistent tunnels
-# and reconnects in bursts after an sshd restart, while the global tunnel pool
-# ceiling is enforced by ws-gateway (TUNNEL_MAX_CONNECTIONS).
+# and reconnects in bursts after an sshd restart, while the per-IP tunnel cap
+# (160) stays strictly below DEFAULT_TUNNEL_MAX_CONNECTIONS (320) so one source
+# IP cannot exhaust the global ws-gateway pool.
 limit_req_zone $binary_remote_addr zone=cag_p0_requests:1m rate=50r/s;\nlimit_req_zone $binary_remote_addr zone=cag_p0_control:1m rate=20r/s;\nlimit_req_zone $binary_remote_addr zone=cag_p0_tunnel_requests:1m rate=50r/s;\nlimit_conn_zone $binary_remote_addr zone=cag_p0_connections:1m;\nlimit_conn_zone $binary_remote_addr zone=cag_p0_control_connections:1m;\nlimit_conn_zone $binary_remote_addr zone=cag_p0_tunnel_connections:1m;\nmap $http_upgrade $cag_p0_upgrade { default upgrade; '' close; }\n` + (runtime || webmcp ? runtimeHttpConfig() : ''),
-    locations: `# Include only in dedicated Artifact virtual hosts.\nlocation = /_gateway/tunnel {\n proxy_pass http://127.0.0.1:22444/tunnel;\n proxy_http_version 1.1;\n proxy_set_header Upgrade $http_upgrade;\n proxy_set_header Connection "upgrade";\n proxy_set_header Cookie "";\n proxy_read_timeout 65s;\n proxy_buffering off;\n limit_req zone=cag_p0_tunnel_requests burst=100 nodelay;\n limit_conn cag_p0_tunnel_connections 200;\n}\n` + control + (runtime || webmcp ? (runtime ? runtimeAssetLocations(runtime) : '') + (webmcp ? webmcpRuntimeAssetLocation(webmcp) : '') + 'location ^~ /_catsco/runtime/ { return 404; }\n' : '') + c.apps.map(a => {
+    locations: `# Include only in dedicated Artifact virtual hosts.\nlocation = /_gateway/tunnel {\n proxy_pass http://127.0.0.1:22444/tunnel;\n proxy_http_version 1.1;\n proxy_set_header Upgrade $http_upgrade;\n proxy_set_header Connection "upgrade";\n proxy_set_header Cookie "";\n proxy_read_timeout 65s;\n proxy_buffering off;\n limit_req zone=cag_p0_tunnel_requests burst=100 nodelay;\n limit_conn cag_p0_tunnel_connections 160;\n}\n` + control + (runtime || webmcp ? (runtime ? runtimeAssetLocations(runtime) : '') + (webmcp ? webmcpRuntimeAssetLocation(webmcp) : '') + 'location ^~ /_catsco/runtime/ { return 404; }\n' : '') + c.apps.map(a => {
       const tags = [];
       if (runtime && (a.annotations === true || (runtime.defaultEnabled && a.annotations !== false))) tags.push(runtimeScript(runtime));
       if (webmcp && (a.webmcp === true || (webmcp.defaultEnabled && a.webmcp !== false))) tags.push(webmcpRuntimeScript(webmcp));

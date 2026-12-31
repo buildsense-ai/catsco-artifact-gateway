@@ -14,16 +14,16 @@ P0 服务使用内存、CPU、任务数上限；OpenSSH 按密钥 permitlisten �
 
 ## 隧道并发上限
 
-WSS adapter 同时最多承载 `TUNNEL_MAX_CONNECTIONS` 条隧道，默认 **160**，超出的连接直接收到 `403`，已在跑的隧道不受影响。
+WSS adapter 同时最多承载 `TUNNEL_MAX_CONNECTIONS` 条隧道，默认 **320**，超出的连接直接收到 `403`，已在跑的隧道不受影响。
 
-这个池是**全局共享的**，不是按 bot 或按应用分配：隧道 URL 不携带身份，adapter 能数的只有它持有的全部连接。所以上限要按「网关上所有应用的总数」来定，而不是某个账号的份额。
+这个池是**全局共享的**，不是按 bot 或按应用分配：隧道 URL 不携带身份，adapter 能数的只有它持有的全部连接。所以上限要按「网关上所有应用的总数」来定，而不是某个账号的份额；同时 Nginx `/_gateway/tunnel` 使用独立的 `cag_p0_tunnel_connections`（单 IP 上限 **160**，严格小于全局池 320）和 `cag_p0_tunnel_requests`（`burst=100`），既能覆盖共享 NAT 出口和多应用宿主机，又避免单一源 IP 占满整个全局池。
 
-定值依据是内存，不是 socket。每条隧道会拉起一对 sshd 进程，实测约 13 MB，所以 160 条约占 2 GB —— 在当前主机（7.5 GB）上是安全的；`/health` 会同时报出 `activeConnections` 与 `maxConnections`，接近上限时应当扩容而不是等用户报连不上。
+定值依据是内存，不是 socket。每条隧道会拉起一对 sshd 进程，实测约 13 MB，所以 320 条在满载时约占 4 GB —— 在当前 15 GB 内存网关主机上是安全的；`/health` 会同时报出 `activeConnections` 与 `maxConnections`，接近上限时应当扩容而不是等用户报连不上。
 
 两条相关的调整：
 
-- **提高上限时要同时确认 `LimitNOFILE`。** 每条隧道占 2 个 fd，`ws-gateway.service` 已从 1024 提到 2048；socket 预算不该先于连接上限被撞到。
-- **unit 与代码都由 CI 安装和重启。** `deploy-prod.yml` 在每次合并到 main 时会装 `ws-gateway.service` 并重启 WSS adapter，所以改了 unit 或 `src/ws-gateway.mjs` 都会自动生效，不需要手工上机。重启会断开现有隧道，连接器会在几秒内自动重连。
+- **提高上限时要同时确认 `LimitNOFILE` 与 `gateway.service` cgroup 上限。** 每条隧道占 2 个 fd，`ws-gateway.service` 已提到 `LimitNOFILE=4096`、`MemoryMax=256M`；`gateway.service`（`catsco-artifact-gateway-p0.service`）同步配置 `MemoryMax=1G`、`TasksMax=512`、`CPUQuota=100%` 且 `MaxStartups 64:30:200`，避免集中重连时撞上握手或 cgroup 上限。
+- **unit 与代码都由 CI 安装和重启。** `deploy-prod.yml` 在每次合并到 main 时会安装刷新 `control-plane.service`、`gateway.service` 和 `ws-gateway.service`，并重启对应服务，所以改了 unit 或源码都会自动生效，不需要手工上机。重启 `catsco-artifact-gateway-p0` 与 WSS adapter 会短暂断开现有隧道，连接器会在几秒内自动重连。
 
 ## 当前试验部署位置
 

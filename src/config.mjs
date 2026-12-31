@@ -122,14 +122,14 @@ export function cookieName(value) {
 //
 // The ceiling is about memory, not sockets: each tunnel spawns a pair of sshd
 // processes costing roughly 13 MB, so the limit is what stops a burst of
-// applications from exhausting the host. 160 leaves room for growth on the
-// current host (about 2 GB of a 4.4 GB budget) while staying far below the point
-// where the service's file descriptor allowance would matter.
+// applications from exhausting the host. 320 holds 237+ registered applications
+// with growth headroom on the 15 GB gateway host (~4 GB worst case) while
+// staying far below the service's file descriptor allowance (LimitNOFILE=4096).
 //
 // The upper bound is a sanity rail, not a capacity statement: a typo of 999999
 // would be accepted by a naive check and then take the host down on the first
 // busy minute.
-export const DEFAULT_TUNNEL_MAX_CONNECTIONS = 160;
+export const DEFAULT_TUNNEL_MAX_CONNECTIONS = 320;
 export function tunnelMaxConnections(value) {
   if (value === undefined || value === null || value === '') return DEFAULT_TUNNEL_MAX_CONNECTIONS;
   const limit = Number(value);
