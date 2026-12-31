@@ -8,10 +8,12 @@ ExecStartPre=/usr/sbin/sshd -t -f /etc/catsco-artifact-gateway/sshd
 ExecStart=/usr/sbin/sshd -D -e -f /etc/catsco-artifact-gateway/sshd
 Restart=on-failure
 RestartSec=5
-MemoryMax=128M
-TasksMax=128
+# Reconnect storms across 200+ registered artifacts briefly fork dozens of sshd
+# pre-auth/PAM handshakes before authenticated sessions move to PAM scopes.
+MemoryMax=512M
+TasksMax=512
 LimitNOFILE=8192
-CPUQuota=25%
+CPUQuota=100%
 UMask=0077
 
 [Install]
