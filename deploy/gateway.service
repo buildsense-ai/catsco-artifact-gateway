@@ -9,8 +9,9 @@ ExecStart=/usr/sbin/sshd -D -e -f /etc/catsco-artifact-gateway/sshd
 Restart=on-failure
 RestartSec=5
 # Reconnect storms across 200+ registered artifacts briefly fork dozens of sshd
-# pre-auth/PAM handshakes before authenticated sessions move to PAM scopes.
-MemoryMax=512M
+# pre-auth/PAM handshakes whose initial anonymous pages stay charged to this
+# cgroup under cgroup v2 even after authenticated sessions move to PAM scopes.
+MemoryMax=1G
 TasksMax=512
 LimitNOFILE=8192
 CPUQuota=100%
