@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { ownerUid, sshArgs, validateConnector, visibility } from '../src/config.mjs';
+import { DEFAULT_TUNNEL_MAX_CONNECTIONS, ownerUid, sshArgs, validateConnector, visibility } from '../src/config.mjs';
 import { renderGateway, defaultMaxBody } from '../src/gateway-config.mjs';
 const c = { appId: 'demo', user: 'cag', host: 'example.com', sshPort: 22443, remotePort: 28191, localPort: 20171, identityFile: '/key', knownHostsFile: '/known', statusFile: '/status' };
 const g = { sshPort: 22443, user: 'cag', publicHosts: ['artifact.example.cc', 'artifact.example.cn'], hostKey: '/etc/cag/key', authorizedKeys: '/etc/cag/keys', apps: [{ id: 'demo', remotePort: 28191, publicKey: 'ssh-ed25519 AAAATEST demo' }] };
@@ -99,22 +99,18 @@ test('WSS wrapper preserves SSH pinning and rejects proxy command injection', ()
   for (const transportUrl of ['ws://host/tunnel', "wss://host/tunnel'; evil", 'wss://host/%h']) assert.throws(() => sshArgs({ ...c, transportUrl }));
 });
 test('gateway denies shell, local forwards, passwords and root', () => {
-  const r = renderGateway(g); for (const x of ['MaxSessions 0', 'PermitOpen none', 'AllowTcpForwarding remote', 'PermitRootLogin no', 'PasswordAuthentication no', 'GatewayPorts no']) assert.ok(r.sshd.includes(x));
+  const r = renderGateway(g); for (const x of ['MaxSessions 0', 'MaxStartups 64:30:200', 'PermitOpen none', 'AllowTcpForwarding remote', 'PermitRootLogin no', 'PasswordAuthentication no', 'GatewayPorts no']) assert.ok(r.sshd.includes(x));
   assert.ok(r.authorizedKeys.includes('permitlisten="127.0.0.1:28191"'));
   assert.ok(r.locations.includes('proxy_pass http://127.0.0.1:28191'));
   assert.ok(r.locations.includes('proxy_buffering off'));
   assert.ok(r.sshd.includes('ListenAddress 127.0.0.1'));
 });
-test('the tunnel admits as many connections per client as an application route', () => {
-  // One client opens a tunnel per application it publishes, and the tunnel
-  // location is a single route shared by all of them. A ceiling below the
-  // application-route ceiling lets the tunnel run out first, so a client is
-  // refused at the tunnel while its own application routes would still accept
-  // it. Both are per-client (limit_conn_zone $binary_remote_addr), so they are
-  // the same unit and must not disagree.
-  //
-  // The directives are rendered one per line, so a block runs from its opening
-  // line to the closing brace.
+test('the tunnel uses its own connection and burst budgets sized for multi-app hosts and shared NAT egress', () => {
+  // One bot host or shared NAT egress maintains dozens of persistent tunnels
+  // from one IP and reconnects them in a wave after sshd restarts. Sharing the
+  // 50-connection bulk app zone and burst=10 request ceiling caused bot hosts
+  // (and shared jump-host NAT IPs) to get 503'd while ws-gateway still had
+  // plenty of global capacity.
   const lines = renderGateway(g).locations.split('\n');
   const blockOf = (header) => {
     const start = lines.findIndex(line => line.includes(header));
@@ -123,11 +119,19 @@ test('the tunnel admits as many connections per client as an application route',
     assert.ok(end > start, `${header} must be a closed block`);
     return lines.slice(start, end + 1).join('\n');
   };
-  const ceilingOf = (block) => block.match(/limit_conn cag_p0_connections (\d+);/)?.[1];
-  const tunnel = ceilingOf(blockOf('location = /_gateway/tunnel'));
-  const application = ceilingOf(blockOf('location ^~ /demo/'));
-  assert.equal(tunnel, application);
-  assert.equal(tunnel, '50');
+  const tunnelBlock = blockOf('location = /_gateway/tunnel');
+  const appBlock = blockOf('location ^~ /demo/');
+  const tunnelConn = tunnelBlock.match(/limit_conn (\w+) (\d+);/);
+  const tunnelReq = tunnelBlock.match(/limit_req zone=(\w+) burst=(\d+)/);
+  const appConn = appBlock.match(/limit_conn (\w+) (\d+);/);
+  assert.equal(tunnelConn?.[1], 'cag_p0_tunnel_connections');
+  assert.equal(tunnelConn?.[2], '160');
+  assert.equal(tunnelReq?.[1], 'cag_p0_tunnel_requests');
+  assert.equal(tunnelReq?.[2], '100');
+  assert.equal(appConn?.[1], 'cag_p0_connections');
+  assert.equal(appConn?.[2], '50');
+  assert.ok(Number(tunnelConn[2]) >= Number(appConn[2]));
+  assert.ok(Number(tunnelConn[2]) < DEFAULT_TUNNEL_MAX_CONNECTIONS, 'a single source IP must not be able to exhaust the global ws-gateway pool');
 });
 
 test('bulk application traffic cannot starve the endpoints that open an application', () => {
@@ -152,8 +156,10 @@ test('bulk application traffic cannot starve the endpoints that open an applicat
   const connectionZones = definedZones('limit_conn_zone');
   assert.ok(requestZones.includes('cag_p0_requests'), 'the bulk request zone must be defined');
   assert.ok(requestZones.includes('cag_p0_control'), 'the control request zone must be defined');
+  assert.ok(requestZones.includes('cag_p0_tunnel_requests'), 'the tunnel request zone must be defined');
   assert.ok(connectionZones.includes('cag_p0_connections'), 'the bulk connection zone must be defined');
   assert.ok(connectionZones.includes('cag_p0_control_connections'), 'the control connection zone must be defined');
+  assert.ok(connectionZones.includes('cag_p0_tunnel_connections'), 'the tunnel connection zone must be defined');
 
   // Blocks are matched on the rendered text, so a single-line control-plane
   // location and a multi-line application route are read the same way.
@@ -191,11 +197,11 @@ test('bulk application traffic cannot starve the endpoints that open an applicat
   assert.equal(requestZoneOf(application)?.[1], 'cag_p0_requests', 'application content must use the bulk request budget');
   assert.equal(connectionZoneOf(application)?.[1], 'cag_p0_connections', 'application content must use the bulk connection budget');
 
-  // The tunnel carries an application's own transport, and its client is the bot
-  // that published it — one bot publishing N applications opens N connections
-  // from one address. It belongs to the bulk budget, not the control one.
+  // Tunnel transports have their own dedicated budget so neither bulk app
+  // requests nor control-plane requests share counters with persistent tunnels.
   const tunnel = blockOf('location = /_gateway/tunnel');
-  assert.equal(connectionZoneOf(tunnel)?.[1], 'cag_p0_connections', 'the tunnel must use the bulk connection budget');
+  assert.equal(requestZoneOf(tunnel)?.[1], 'cag_p0_tunnel_requests', 'the tunnel must use its dedicated request budget');
+  assert.equal(connectionZoneOf(tunnel)?.[1], 'cag_p0_tunnel_connections', 'the tunnel must use its dedicated connection budget');
 
   // A control-plane ceiling below the bulk one reintroduces the same starvation
   // in the connection dimension, so the control ceiling must not be the smaller.

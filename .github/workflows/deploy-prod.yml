@@ -24,11 +24,12 @@ jobs:
     env:
       GATEWAY_ROOT: /opt/catsco-artifact-gateway
       UNIT: catsco-artifact-gateway-control-plane
+      SSH_UNIT: catsco-artifact-gateway-p0
       WSS_UNIT: catsco-artifact-gateway-wss-p0
       # The tunnel limit the adapter must report after a deploy. Kept here so the
       # deploy fails loudly if the default reverts, instead of only checking that
       # the field exists. Change this together with DEFAULT_TUNNEL_MAX_CONNECTIONS.
-      EXPECTED_TUNNEL_MAX: "160"
+      EXPECTED_TUNNEL_MAX: "320"
     steps:
       - uses: actions/checkout@v6
 
@@ -70,16 +71,16 @@ jobs:
 
       - name: Install or refresh the units
         # Everything here is idempotent: the root helper, the path unit that
-        # watches gateway.json, and the two long-running units. The control plane
-        # needs ReadWritePaths, or the registration API cannot write its own
-        # config. The WSS adapter is installed here too, or a change to its limit
-        # would be copied to the host and never take effect: it reads that file
-        # only at startup, and nothing else installs its unit.
+        # watches gateway.json, and the three long-running units (control plane,
+        # isolated sshd transport, and WSS adapter). Installing gateway.service
+        # here ensures cgroup resource ceiling updates take effect on every host
+        # instead of staying stranded in /opt/catsco-artifact-gateway/deploy/.
         run: |
           ssh cag "set -e
             sudo -n chmod 755 $GATEWAY_ROOT/deploy/apply-config.sh
             sudo -n install -m 644 $GATEWAY_ROOT/deploy/cag-apply.service $GATEWAY_ROOT/deploy/cag-apply.path /etc/systemd/system/
             sudo -n install -m 644 $GATEWAY_ROOT/deploy/control-plane.service /etc/systemd/system/$UNIT.service
+            sudo -n install -m 644 $GATEWAY_ROOT/deploy/gateway.service /etc/systemd/system/$SSH_UNIT.service
             sudo -n install -m 644 $GATEWAY_ROOT/deploy/ws-gateway.service /etc/systemd/system/$WSS_UNIT.service
             sudo -n systemctl daemon-reload
             sudo -n systemctl enable --now cag-apply.path"
@@ -132,6 +133,18 @@ jobs:
           ssh cag "sudo -n systemctl restart $UNIT"
           sleep 2
           ssh cag "sudo -n systemctl is-active $UNIT"
+
+      - name: Restart the isolated SSH transport
+        # Refresh the sshd unit so changes to deploy/gateway.service take full
+        # effect. Restarting briefly drops open tunnels (the next step restarts
+        # the WSS adapter in the same rollout window), and connectors reconnect
+        # automatically within a few seconds.
+        run: |
+          set -e
+          ssh cag "sudo -n /usr/sbin/sshd -t -f /etc/catsco-artifact-gateway/sshd"
+          ssh cag "sudo -n systemctl restart $SSH_UNIT"
+          sleep 1
+          ssh cag "sudo -n systemctl is-active $SSH_UNIT"
 
       - name: Restart the WSS adapter
         # The adapter reads TUNNEL_MAX_CONNECTIONS once, at startup, so a copied
